@@ -1,0 +1,416 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+PINNED_IMAGE="vllm/vllm-openai@sha256:c2dc759f5984f69c1e2418c6af7c26eb756f5ed2a8934c768ae1253645d1449e"
+BUILT_IMAGE_DEFAULT="inkling-2-mini-spark:latest"
+
+TARGET_MODEL="thinkingmachines/Inkling-2-Mini"
+TARGET_REVISION="c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
+DRAFT_MODEL="incoai/Inkling-2-Mini-DFlash2"
+DRAFT_REVISION="4f9088ea66c21f2b99ed657d1941c306b03e84d2"
+
+SPARSE_PREFILL_COMPILATION_CONFIG='{"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256,384,512]}'
+SPECULATIVE_CONFIG="{\"method\":\"dflash\",\"model\":\"${DRAFT_MODEL}\",\"revision\":\"${DRAFT_REVISION}\",\"num_speculative_tokens\":7,\"draft_sample_method\":\"probabilistic\"}"
+
+PROFILE="nvfp4"
+PROFILE_SET="false"
+IMAGE=""
+DO_BUILD="false"
+DO_PULL="false"
+DRY_RUN="false"
+DETACH="false"
+ACTION="serve"
+RUNTIME_PATCH="auto"
+
+PORT="8000"
+HOST="0.0.0.0"
+MAX_MODEL_LEN="262144"
+GPU_MEMORY_UTILIZATION="0.8"
+CONTAINER_NAME="inkling2-mini"
+HF_CACHE_DIR="${HF_HOME:-$HOME/.cache/huggingface}"
+
+PORT_MAPPINGS=()
+EXTRA_ENV_ARGS=()
+EXTRA_VLLM_ARGS=()
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [profile] [options] [-- <extra vllm serve args>]
+
+Serve Thinking Machines Inkling 2 Mini with Inco AI DFlash2 + SM12x Humming
+optimizations on a single NVIDIA DGX Spark.
+
+Profiles (default: nvfp4):
+  nvfp4      Full Humming NVFP4 target dense/head/coda + GB10 tile tuning +
+             MXFP8 DFlash2 backbone + NVFP4 DFlash2 lm_head + sparse prefill CG
+             (lowest step latency, highest sampled/4-req/8-req throughput)
+  mxfp8      Full Humming MXFP8 target dense/head/coda + MXFP8 DFlash2 backbone +
+             NVFP4 DFlash2 lm_head + sparse prefill CG
+             (highest greedy coding & 41K long-context throughput)
+  lossless   100% target-lossless: quantizes only DFlash2 lm_head (NVFP4) and
+             DFlash2 backbone (MXFP8); target model & target lm_head untouched
+  dflash2    Baseline unoptimized DFlash2 on pinned vLLM image (adapter mod only)
+
+Options:
+  --build                        Build the pre-patched image ($BUILT_IMAGE_DEFAULT)
+                                 from Dockerfile and run it
+  --image <ref>                  Use a specific Docker image (skips runtime patching
+                                 unless --runtime-patch is also passed)
+  --runtime-patch                Force mounting and applying mods at container start
+  --pull                         Pull the Docker image before starting
+  --port <port>                  Server port (default: $PORT)
+  --host <host>                  Bind host (default: $HOST)
+  --max-model-len <tokens>       Max context length (default: $MAX_MODEL_LEN)
+  --gpu-memory-utilization <f>   GPU memory fraction (default: $GPU_MEMORY_UTILIZATION)
+  --name <container>             Docker container name (default: $CONTAINER_NAME)
+  --hf-cache <dir>               Host Hugging Face cache dir (default: \$HF_HOME or ~/.cache/huggingface)
+  -p, --publish <host:container> Publish port(s) instead of --network host (repeatable)
+  -e, --env <KEY=VALUE>          Extra container env var (repeatable; overrides profile)
+  -d, --detach                   Run container in the background
+  --dry-run                      Print the docker command(s) without executing
+  --stop                         Stop the running container (--name)
+  --logs                         Follow logs of the running container (--name)
+  -h, --help                     Show this help message
+
+Examples:
+  ./serve.sh                              # Launch nvfp4 profile (runtime-patched)
+  ./serve.sh mxfp8 --port 8080 -d         # Launch mxfp8 profile in background on 8080
+  ./serve.sh nvfp4 --build                # Build pre-patched image and launch nvfp4
+  ./serve.sh lossless --dry-run           # Preview exact docker command
+  ./serve.sh --stop                       # Stop running container
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        nvfp4|mxfp8|lossless|dflash2)
+            if [[ "$PROFILE_SET" == "true" ]]; then
+                echo "Error: Profile specified more than once ('$PROFILE' and '$1')." >&2
+                exit 1
+            fi
+            PROFILE="$1"
+            PROFILE_SET="true"
+            shift
+            ;;
+        --build)
+            DO_BUILD="true"
+            shift
+            ;;
+        --image)
+            [[ $# -ge 2 ]] || { echo "Error: --image requires an argument." >&2; exit 1; }
+            IMAGE="$2"
+            shift 2
+            ;;
+        --image=*)
+            IMAGE="${1#*=}"
+            shift
+            ;;
+        --runtime-patch)
+            RUNTIME_PATCH="true"
+            shift
+            ;;
+        --pull)
+            DO_PULL="true"
+            shift
+            ;;
+        --port)
+            [[ $# -ge 2 ]] || { echo "Error: --port requires an argument." >&2; exit 1; }
+            PORT="$2"
+            shift 2
+            ;;
+        --port=*)
+            PORT="${1#*=}"
+            shift
+            ;;
+        --host)
+            [[ $# -ge 2 ]] || { echo "Error: --host requires an argument." >&2; exit 1; }
+            HOST="$2"
+            shift 2
+            ;;
+        --host=*)
+            HOST="${1#*=}"
+            shift
+            ;;
+        --max-model-len)
+            [[ $# -ge 2 ]] || { echo "Error: --max-model-len requires an argument." >&2; exit 1; }
+            MAX_MODEL_LEN="$2"
+            shift 2
+            ;;
+        --max-model-len=*)
+            MAX_MODEL_LEN="${1#*=}"
+            shift
+            ;;
+        --gpu-memory-utilization)
+            [[ $# -ge 2 ]] || { echo "Error: --gpu-memory-utilization requires an argument." >&2; exit 1; }
+            GPU_MEMORY_UTILIZATION="$2"
+            shift 2
+            ;;
+        --gpu-memory-utilization=*)
+            GPU_MEMORY_UTILIZATION="${1#*=}"
+            shift
+            ;;
+        --name)
+            [[ $# -ge 2 ]] || { echo "Error: --name requires an argument." >&2; exit 1; }
+            CONTAINER_NAME="$2"
+            shift 2
+            ;;
+        --name=*)
+            CONTAINER_NAME="${1#*=}"
+            shift
+            ;;
+        --hf-cache)
+            [[ $# -ge 2 ]] || { echo "Error: --hf-cache requires an argument." >&2; exit 1; }
+            HF_CACHE_DIR="$2"
+            shift 2
+            ;;
+        --hf-cache=*)
+            HF_CACHE_DIR="${1#*=}"
+            shift
+            ;;
+        -p|--publish)
+            [[ $# -ge 2 ]] || { echo "Error: --publish requires an argument." >&2; exit 1; }
+            PORT_MAPPINGS+=("$2")
+            shift 2
+            ;;
+        -p=*|--publish=*)
+            PORT_MAPPINGS+=("${1#*=}")
+            shift
+            ;;
+        -e|--env)
+            [[ $# -ge 2 ]] || { echo "Error: --env requires an argument." >&2; exit 1; }
+            EXTRA_ENV_ARGS+=("-e" "$2")
+            shift 2
+            ;;
+        -e=*|--env=*)
+            EXTRA_ENV_ARGS+=("-e" "${1#*=}")
+            shift
+            ;;
+        -d|--detach)
+            DETACH="true"
+            shift
+            ;;
+        --dry-run)
+            DRY_RUN="true"
+            shift
+            ;;
+        --stop)
+            ACTION="stop"
+            shift
+            ;;
+        --logs)
+            ACTION="logs"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            EXTRA_VLLM_ARGS+=("$@")
+            break
+            ;;
+        *)
+            echo "Error: Unknown argument: $1" >&2
+            echo "Run '$(basename "$0") --help' for usage." >&2
+            exit 1
+            ;;
+    esac
+done
+
+print_cmd() {
+    local out=""
+    local arg
+    for arg in "$@"; do
+        printf -v out '%s%q ' "$out" "$arg"
+    done
+    echo "${out% }"
+}
+
+run_cmd() {
+    if [[ "$DRY_RUN" == "true" ]]; then
+        print_cmd "$@"
+    else
+        "$@"
+    fi
+}
+
+if [[ "$ACTION" == "stop" ]]; then
+    run_cmd docker stop "$CONTAINER_NAME"
+    exit 0
+fi
+
+if [[ "$ACTION" == "logs" ]]; then
+    run_cmd docker logs -f "$CONTAINER_NAME"
+    exit 0
+fi
+
+# Resolve image and whether runtime patching is needed
+if [[ "$DO_BUILD" == "true" ]]; then
+    IMAGE="${IMAGE:-$BUILT_IMAGE_DEFAULT}"
+    if [[ "$RUNTIME_PATCH" == "auto" ]]; then
+        RUNTIME_PATCH="false"
+    fi
+elif [[ -n "$IMAGE" ]]; then
+    if [[ "$RUNTIME_PATCH" == "auto" ]]; then
+        if [[ "$IMAGE" == "$PINNED_IMAGE" ]]; then
+            RUNTIME_PATCH="true"
+        else
+            RUNTIME_PATCH="false"
+        fi
+    fi
+else
+    IMAGE="$PINNED_IMAGE"
+    if [[ "$RUNTIME_PATCH" == "auto" ]]; then
+        RUNTIME_PATCH="true"
+    fi
+fi
+
+# Configure profile environment variables and vLLM arguments
+PROFILE_ENV_ARGS=()
+USE_PERF_OPT="true"
+USE_SPARSE_PREFILL_CG="false"
+
+case "$PROFILE" in
+    nvfp4)
+        PROFILE_ENV_ARGS+=(
+            -e "INKLING2_OPT_MOE=coda_nvfp4"
+            -e "INKLING2_OPT_W4A4_TUNE=1"
+            -e "INKLING2_OPT_W4A16_TUNE=1"
+            -e "INKLING2_OPT_DFLASH_LMHEAD=nvfp4"
+            -e "INKLING2_OPT_DFLASH_BACKBONE=mxfp8"
+            -e "INKLING2_OPT_TARGET_DENSE=nvfp4_all"
+        )
+        USE_SPARSE_PREFILL_CG="true"
+        ;;
+    mxfp8)
+        PROFILE_ENV_ARGS+=(
+            -e "INKLING2_OPT_MOE=mxfp8_only"
+            -e "INKLING2_OPT_DFLASH_LMHEAD=nvfp4"
+            -e "INKLING2_OPT_DFLASH_BACKBONE=mxfp8"
+            -e "INKLING2_OPT_TARGET_DENSE=mxfp8_all"
+        )
+        USE_SPARSE_PREFILL_CG="true"
+        ;;
+    lossless)
+        PROFILE_ENV_ARGS+=(
+            -e "INKLING2_OPT_DFLASH_LMHEAD=nvfp4"
+            -e "INKLING2_OPT_DFLASH_BACKBONE=mxfp8"
+        )
+        ;;
+    dflash2)
+        USE_PERF_OPT="false"
+        ;;
+esac
+
+VLLM_ARGS=(
+    vllm serve "$TARGET_MODEL"
+    --revision "$TARGET_REVISION"
+    --tokenizer-revision "$TARGET_REVISION"
+    --host "$HOST"
+    --port "$PORT"
+    --tensor-parallel-size 1
+    --max-model-len "$MAX_MODEL_LEN"
+    --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION"
+    --reasoning-parser inkling
+    --enable-auto-tool-choice
+    --tool-call-parser inkling
+    --moe-backend humming
+)
+
+if [[ "$USE_SPARSE_PREFILL_CG" == "true" ]]; then
+    VLLM_ARGS+=(--compilation-config "$SPARSE_PREFILL_COMPILATION_CONFIG")
+fi
+
+VLLM_ARGS+=(--speculative-config "$SPECULATIVE_CONFIG")
+
+if [[ ${#EXTRA_VLLM_ARGS[@]} -gt 0 ]]; then
+    VLLM_ARGS+=("${EXTRA_VLLM_ARGS[@]}")
+fi
+
+# Build or pull if requested
+if [[ "$DO_BUILD" == "true" ]]; then
+    run_cmd docker build -t "$IMAGE" "$SCRIPT_DIR"
+elif [[ "$DO_PULL" == "true" ]]; then
+    run_cmd docker pull "$IMAGE"
+fi
+
+if [[ "$DRY_RUN" != "true" ]]; then
+    mkdir -p "$HF_CACHE_DIR"
+fi
+
+DOCKER_CMD=(
+    docker run
+    --gpus all
+    --rm
+    --ipc=host
+    --ulimit memlock=-1:-1
+    --ulimit nofile=65536:65536
+    --name "$CONTAINER_NAME"
+)
+
+if [[ "$DETACH" == "true" ]]; then
+    DOCKER_CMD+=(-d)
+fi
+
+if [[ ${#PORT_MAPPINGS[@]} -gt 0 ]]; then
+    for mapping in "${PORT_MAPPINGS[@]}"; do
+        DOCKER_CMD+=(-p "$mapping")
+    done
+else
+    DOCKER_CMD+=(--network host)
+fi
+
+DOCKER_CMD+=(
+    -v "${HF_CACHE_DIR}:/root/.cache/huggingface"
+    -e "VLLM_HOST_IP=127.0.0.1"
+    -e "NCCL_SOCKET_IFNAME=lo"
+    -e "NCCL_IB_DISABLE=1"
+    -e "GLOO_SOCKET_IFNAME=lo"
+    -e "TP_SOCKET_IFNAME=lo"
+    -e "NCCL_IGNORE_CPU_AFFINITY=1"
+)
+
+if [[ -n "${HF_TOKEN:-}" ]]; then
+    DOCKER_CMD+=(-e HF_TOKEN)
+fi
+
+if [[ ${#PROFILE_ENV_ARGS[@]} -gt 0 ]]; then
+    DOCKER_CMD+=("${PROFILE_ENV_ARGS[@]}")
+fi
+
+if [[ ${#EXTRA_ENV_ARGS[@]} -gt 0 ]]; then
+    DOCKER_CMD+=("${EXTRA_ENV_ARGS[@]}")
+fi
+
+if [[ "$RUNTIME_PATCH" == "true" ]]; then
+    DOCKER_CMD+=(
+        -v "${SCRIPT_DIR}/mods:/opt/inkling2-mods:ro"
+        --entrypoint bash
+        "$IMAGE"
+        -c
+    )
+    if [[ "$USE_PERF_OPT" == "true" ]]; then
+        DOCKER_CMD+=(
+            '/opt/inkling2-mods/inkling2-dflash2/run.sh && /opt/inkling2-mods/inkling2-perf-opt/run.sh && exec "$@"'
+            --
+            "${VLLM_ARGS[@]}"
+        )
+    else
+        DOCKER_CMD+=(
+            '/opt/inkling2-mods/inkling2-dflash2/run.sh && exec "$@"'
+            --
+            "${VLLM_ARGS[@]}"
+        )
+    fi
+else
+    DOCKER_CMD+=(
+        --entrypoint ""
+        "$IMAGE"
+        "${VLLM_ARGS[@]}"
+    )
+fi
+
+run_cmd "${DOCKER_CMD[@]}"
