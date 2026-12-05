@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Shell syntax check
+        run: bash -n serve.sh mods/*/*.sh tests/*.sh
+
+      - name: ShellCheck
+        run: shellcheck -S warning serve.sh mods/*/*.sh tests/*.sh
+
+      - name: Python syntax check
+        run: python3 -B -m py_compile mods/*/*.py
+
+      - name: Ruff check
+        uses: astral-sh/ruff-action@v3
+        with:
+          args: check mods/
+
+  test:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test inkling2-dflash2 mod
+        run: ./tests/test_inkling2_dflash2_mod.sh
+
+      - name: Test inkling2-perf-opt mod
+        run: ./tests/test_inkling2_perf_opt_mod.sh
+
+      - name: Test serve.sh CLI
+        run: ./tests/test_serve.sh

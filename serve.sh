@@ -467,6 +467,7 @@ if [[ "$RUNTIME_PATCH" == "true" && ${#PATCH_STEPS[@]} -gt 0 ]]; then
     for step in "${PATCH_STEPS[@]}"; do
         PATCH_CMD+="${step} && "
     done
+    # shellcheck disable=SC2016
     PATCH_CMD+='exec "$@"'
     DOCKER_CMD+=(
         -v "${SCRIPT_DIR}/mods:/opt/inkling2-mods:ro"
