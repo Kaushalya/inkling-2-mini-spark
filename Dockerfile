@@ -9,6 +9,7 @@
 #   ./serve.sh mxfp8 --image inkling-2-mini-spark:latest
 #   ./serve.sh lossless --image inkling-2-mini-spark:latest
 #   ./serve.sh dflash2 --image inkling-2-mini-spark:latest
+#   ./serve.sh dspark --image inkling-2-mini-spark:latest
 
 FROM vllm/vllm-openai@sha256:c2dc759f5984f69c1e2418c6af7c26eb756f5ed2a8934c768ae1253645d1449e
 

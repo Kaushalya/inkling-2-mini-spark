@@ -221,12 +221,17 @@ class HummingDraftLMHead(nn.Module):
 
     def __init__(self, target_lm_head: nn.Module, vocab_size: int, mode: str) -> None:
         super().__init__()
+        tp_size = getattr(target_lm_head, "tp_size", 1)
+        if tp_size != 1:
+            raise ValueError(
+                f"HummingDraftLMHead only supports tensor_parallel_size=1, got {tp_size}"
+            )
         self.shard_indices = SimpleNamespace(
             org_vocab_start_index=0,
             org_vocab_end_index=vocab_size,
             num_org_vocab_padding=0,
         )
-        self.tp_size = getattr(target_lm_head, "tp_size", 1)
+        self.tp_size = tp_size
         self.org_vocab_size = vocab_size
         self.padding_size = 0
         self.bias = None
@@ -302,17 +307,31 @@ def tune_humming_experts_gb10(humming_experts: Any, nvfp4: bool, is_w4a4: bool) 
             humming_experts.tuning_strs[name] = json.dumps(humming_experts.tunings[name])
 
 
+def get_target_lmhead_mode() -> str:
+    """Return Humming quantization mode for target lm_head, or empty string."""
+    td = os.environ.get("INKLING2_OPT_TARGET_DENSE", "").strip().lower()
+    if td in ("mxfp8_all", "nvfp4_mxfp8_head"):
+        return "mxfp8"
+    if td == "nvfp4_all":
+        return "nvfp4"
+    return ""
+
+
 def quantize_dflash_model_inplace(
     dflash_model: nn.Module, target_lm_head: nn.Module | None
 ) -> None:
-    """Apply env-selected online Humming quantization to DFlash2 draft model."""
+    """Apply env-selected online Humming quantization to DFlash2 draft model
+    and (when enabled) eagerly quantize the target lm_head at load time.
+    """
     lmhead_mode = os.environ.get("INKLING2_OPT_DFLASH_LMHEAD", "").strip().lower()
     backbone_mode = os.environ.get("INKLING2_OPT_DFLASH_BACKBONE", "").strip().lower()
     quant_conv = os.environ.get("INKLING2_OPT_DFLASH_CONV", "").strip() == "1"
-    if not lmhead_mode and not backbone_mode:
+    target_head_mode = get_target_lmhead_mode()
+    if not lmhead_mode and not backbone_mode and not target_head_mode:
         return
 
     t0 = time.perf_counter()
+    did_quant = False
     if lmhead_mode and target_lm_head is not None:
         vocab_size = min(
             int(getattr(dflash_model.candidate_logits_processor, "vocab_size", 200058)),
@@ -323,9 +342,42 @@ def quantize_dflash_model_inplace(
         )
         if hasattr(dflash_model, "candidate_logits_processor"):
             dflash_model.candidate_logits_processor.head_dtype = None
+        did_quant = True
         print(
             f"[inkling2-perf-opt] Quantized DFlash2 draft lm_head ({vocab_size}x"
             f"{target_lm_head.weight.shape[1]}) -> Humming {lmhead_mode}",
+            flush=True,
+        )
+
+    if (
+        target_head_mode
+        and target_lm_head is not None
+        and getattr(target_lm_head, "_humming_target_lmhead_op", None) is None
+        and hasattr(target_lm_head, "weight")
+        and target_lm_head.weight.numel() > 0
+    ):
+        target_bias = getattr(target_lm_head, "bias", None)
+        target_lm_head._humming_target_lmhead_op = HummingDenseOp(
+            target_lm_head.weight.data,
+            mode=target_head_mode,
+            bias=target_bias,
+            use_stream_k=False,
+            slice_n=True,
+        )
+        embed_tokens = getattr(getattr(dflash_model, "model", None), "embed_tokens", None)
+        embed_w = getattr(embed_tokens, "weight", None)
+        freed = False
+        if (
+            embed_w is not None
+            and embed_w.numel() > 0
+            and target_lm_head.weight.data_ptr() != embed_w.data_ptr()
+        ):
+            target_lm_head.weight.data = target_lm_head.weight.data.new_empty((0,))
+            freed = True
+        did_quant = True
+        print(
+            f"[inkling2-perf-opt] Quantized target lm_head -> Humming {target_head_mode}"
+            f"{' (freed BF16 weight)' if freed else ''}",
             flush=True,
         )
 
@@ -371,11 +423,16 @@ def quantize_dflash_model_inplace(
                 fused_kv, mode=backbone_mode, bias=fused_bias, use_stream_k=False
             )
             draft_inner._fused_kv_weight = fused_kv.new_empty((0,))
+            if fused_bias is not None:
+                draft_inner._fused_kv_bias = None
             count += 1
 
-        torch.cuda.empty_cache()
+        did_quant = True
         print(
             f"[inkling2-perf-opt] Quantized {count} DFlash2 backbone linears -> "
             f"Humming {backbone_mode} in {time.perf_counter() - t0:.2f}s",
             flush=True,
         )
+
+    if did_quant and torch.cuda.is_available():
+        torch.cuda.empty_cache()

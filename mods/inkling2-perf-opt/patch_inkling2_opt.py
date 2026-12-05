@@ -3,7 +3,6 @@
 from importlib.metadata import version
 from importlib.util import find_spec
 from pathlib import Path
-import shutil
 import sys
 
 
@@ -125,10 +124,24 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
             "            ignore_invalid_experts=True,\n"
             "        )[:3]\n",
             """        bm = self._block_m(name, rows)
-        cache_key = (tiles.data_ptr(), rows, bm)
+        use_cache = getattr(self, "_use_align_cache", None)
+        if use_cache is None:
+            import os
+            use_cache = any(
+                os.environ.get(k, "").strip()
+                for k in (
+                    "INKLING2_OPT_MOE",
+                    "INKLING2_OPT_DFLASH_LMHEAD",
+                    "INKLING2_OPT_DFLASH_BACKBONE",
+                    "INKLING2_OPT_TARGET_DENSE",
+                )
+            )
+            self._use_align_cache = use_cache
+        cache_key = (ids.data_ptr(), rows, bm)
         cached = getattr(self, "_last_align", None)
-        if name == "w2" and cached is not None and cached[0] == cache_key:
+        if use_cache and name == "w2" and cached is not None and cached[0] == cache_key:
             sorted_ids, expert_ids, count = cached[1]
+            self._last_align = None
         else:
             sorted_ids, expert_ids, count = moe_align_block_size(
                 ids,
@@ -136,8 +149,10 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
                 self.num_experts,
                 ignore_invalid_experts=True,
             )[:3]
-            if name == "w13":
+            if use_cache and name == "w13":
                 self._last_align = (cache_key, (sorted_ids, expert_ids, count))
+            elif name == "w2":
+                self._last_align = None
 """,
         ),
     ),
@@ -220,10 +235,14 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
             """        if getattr(self, "_humming_qkvr_full", None) is not None or getattr(self, "_humming_q_side", None) is not None:
             if x_k is x_q and x_v is x_q and self._humming_qkvr_full is not None:
                 projected = self._humming_qkvr_full(x_q)
+                add_linear_lora(self.qkvr, projected, x_q, range(6))
                 return list(projected.split(self.split_sizes, dim=-1)[:6])
             projected = self._humming_q_side(x_q)
             k = self._humming_k(x_k)
             v = self._humming_v(x_v)
+            add_linear_lora(self.qkvr, projected, x_q, range(4))
+            add_linear_lora(self.qkvr, k, x_k, range(4, 5))
+            add_linear_lora(self.qkvr, v, x_v, range(5, 6))
             return [*projected.split(self.q_side_splits, dim=-1)[:4], k, v]
         weight = self.qkvr.weight
         if x_k is x_q and x_v is x_q:
@@ -259,22 +278,26 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
             "            return sm12x_bf16_gemv(\n"
             "                hidden_states, lm_head.weight, embedding_bias, out_dtype=torch.float32\n"
             "            )\n",
-            """        import os
-        _td = os.environ.get("INKLING2_OPT_TARGET_DENSE", "").strip().lower()
-        _head_mode = (
-            "mxfp8" if _td in ("mxfp8_all", "nvfp4_mxfp8_head")
-            else "nvfp4" if _td == "nvfp4_all"
-            else ""
-        )
+            """        _head_mode = getattr(self, "_humming_head_mode", None)
+        if _head_mode is None:
+            from .inkling2_humming_opt import get_target_lmhead_mode
+            _head_mode = get_target_lmhead_mode()
+            self._humming_head_mode = _head_mode
         if _head_mode:
             op = getattr(lm_head, "_humming_target_lmhead_op", None)
             if op is None:
                 from .inkling2_humming_opt import HummingDenseOp
                 op = HummingDenseOp(
-                    lm_head.weight.data, mode=_head_mode, use_stream_k=False, slice_n=True
+                    lm_head.weight.data,
+                    mode=_head_mode,
+                    bias=embedding_bias,
+                    use_stream_k=False,
+                    slice_n=True,
                 )
                 lm_head._humming_target_lmhead_op = op
             out = op(hidden_states)
+            if embedding_bias is not None and op.tensors.get("bias") is None:
+                out = out + embedding_bias
             return out.to(self.head_dtype) if self.head_dtype is not None else out
         if (
             self.head_dtype == torch.float32
@@ -314,10 +337,14 @@ def apply(root: Path, mod_dir: Path | None = None) -> None:
             staged[path] = updated
 
     helper_src = mod_dir / "inkling2_humming_opt.py"
-    compile(helper_src.read_text(), str(helper_src), "exec")
+    helper_text = helper_src.read_text()
+    compile(helper_text, str(helper_src), "exec")
     helper_dst = root / "models/inkling2/nvidia/inkling2_humming_opt.py"
     helper_dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(helper_src, helper_dst)
+    helper_tmp = helper_dst.with_suffix(".py.inkling2-perf-opt-tmp")
+    helper_tmp.write_text(helper_text)
+    helper_tmp.chmod(helper_src.stat().st_mode)
+    helper_tmp.replace(helper_dst)
 
     for path, updated in staged.items():
         temporary = path.with_suffix(".py.inkling2-perf-opt-tmp")

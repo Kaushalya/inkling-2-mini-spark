@@ -12,10 +12,13 @@ DRAFT_MODEL="incoai/Inkling-2-Mini-DFlash2"
 DRAFT_REVISION="4f9088ea66c21f2b99ed657d1941c306b03e84d2"
 
 SPARSE_PREFILL_COMPILATION_CONFIG='{"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256,384,512]}'
-SPECULATIVE_CONFIG="{\"method\":\"dflash\",\"model\":\"${DRAFT_MODEL}\",\"revision\":\"${DRAFT_REVISION}\",\"num_speculative_tokens\":7,\"draft_sample_method\":\"probabilistic\"}"
+DFLASH2_SPECULATIVE_CONFIG="{\"method\":\"dflash\",\"model\":\"${DRAFT_MODEL}\",\"revision\":\"${DRAFT_REVISION}\",\"num_speculative_tokens\":7,\"draft_sample_method\":\"probabilistic\"}"
+DSPARK_SPECULATIVE_CONFIG='{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
 
 PROFILE="nvfp4"
 PROFILE_SET="false"
+SPECULATOR=""
+SPECULATOR_SET="false"
 IMAGE=""
 DO_BUILD="false"
 DO_PULL="false"
@@ -52,8 +55,12 @@ Profiles (default: nvfp4):
   lossless   100% target-lossless: quantizes only DFlash2 lm_head (NVFP4) and
              DFlash2 backbone (MXFP8); target model & target lm_head untouched
   dflash2    Baseline unoptimized DFlash2 on pinned vLLM image (adapter mod only)
+  dspark     Baseline bundled DSpark speculator on pinned vLLM image (no mods)
 
 Options:
+  --speculator <dflash2|dspark>  Speculative decoding method (default: dflash2,
+                                 or dspark for the dspark profile; combine with
+                                 nvfp4/mxfp8 to run target optimizations with DSpark)
   --build                        Build the pre-patched image ($BUILT_IMAGE_DEFAULT)
                                  from Dockerfile and run it
   --image <ref>                  Use a specific Docker image (skips runtime patching
@@ -79,19 +86,32 @@ Examples:
   ./serve.sh mxfp8 --port 8080 -d         # Launch mxfp8 profile in background on 8080
   ./serve.sh nvfp4 --build                # Build pre-patched image and launch nvfp4
   ./serve.sh lossless --dry-run           # Preview exact docker command
+  ./serve.sh dspark                       # Launch baseline bundled DSpark speculator
+  ./serve.sh nvfp4 --speculator dspark    # Launch nvfp4 target opts with DSpark
   ./serve.sh --stop                       # Stop running container
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        nvfp4|mxfp8|lossless|dflash2)
+        nvfp4|mxfp8|lossless|dflash2|dspark)
             if [[ "$PROFILE_SET" == "true" ]]; then
                 echo "Error: Profile specified more than once ('$PROFILE' and '$1')." >&2
                 exit 1
             fi
             PROFILE="$1"
             PROFILE_SET="true"
+            shift
+            ;;
+        --speculator)
+            [[ $# -ge 2 ]] || { echo "Error: --speculator requires an argument." >&2; exit 1; }
+            SPECULATOR="$2"
+            SPECULATOR_SET="true"
+            shift 2
+            ;;
+        --speculator=*)
+            SPECULATOR="${1#*=}"
+            SPECULATOR_SET="true"
             shift
             ;;
         --build)
@@ -268,10 +288,51 @@ else
     fi
 fi
 
+# Resolve speculator and validate profile/speculator combinations
+if [[ "$SPECULATOR_SET" == "false" ]]; then
+    if [[ "$PROFILE" == "dspark" ]]; then
+        SPECULATOR="dspark"
+    else
+        SPECULATOR="dflash2"
+    fi
+fi
+
+case "$SPECULATOR" in
+    dflash2|dspark)
+        ;;
+    *)
+        echo "Error: Unknown speculator '$SPECULATOR' (expected 'dflash2' or 'dspark')." >&2
+        exit 1
+        ;;
+esac
+
+if [[ "$PROFILE" == "dspark" && "$SPECULATOR" == "dflash2" ]]; then
+    echo "Error: Profile 'dspark' cannot be combined with '--speculator dflash2'." >&2
+    exit 1
+fi
+
+if [[ "$PROFILE" == "dflash2" && "$SPECULATOR" == "dspark" ]]; then
+    echo "Error: Profile 'dflash2' cannot be combined with '--speculator dspark'." >&2
+    exit 1
+fi
+
+if [[ "$PROFILE" == "lossless" && "$SPECULATOR" == "dspark" ]]; then
+    echo "Error: Profile 'lossless' only quantizes DFlash2; use the 'dspark' profile for target-lossless DSpark." >&2
+    exit 1
+fi
+
 # Configure profile environment variables and vLLM arguments
 PROFILE_ENV_ARGS=()
+USE_DFLASH2_MOD="false"
 USE_PERF_OPT="true"
 USE_SPARSE_PREFILL_CG="false"
+
+if [[ "$SPECULATOR" == "dflash2" ]]; then
+    USE_DFLASH2_MOD="true"
+    SPECULATIVE_CONFIG="$DFLASH2_SPECULATIVE_CONFIG"
+else
+    SPECULATIVE_CONFIG="$DSPARK_SPECULATIVE_CONFIG"
+fi
 
 case "$PROFILE" in
     nvfp4)
@@ -279,19 +340,27 @@ case "$PROFILE" in
             -e "INKLING2_OPT_MOE=coda_nvfp4"
             -e "INKLING2_OPT_W4A4_TUNE=1"
             -e "INKLING2_OPT_W4A16_TUNE=1"
-            -e "INKLING2_OPT_DFLASH_LMHEAD=nvfp4"
-            -e "INKLING2_OPT_DFLASH_BACKBONE=mxfp8"
             -e "INKLING2_OPT_TARGET_DENSE=nvfp4_all"
         )
+        if [[ "$SPECULATOR" == "dflash2" ]]; then
+            PROFILE_ENV_ARGS+=(
+                -e "INKLING2_OPT_DFLASH_LMHEAD=nvfp4"
+                -e "INKLING2_OPT_DFLASH_BACKBONE=mxfp8"
+            )
+        fi
         USE_SPARSE_PREFILL_CG="true"
         ;;
     mxfp8)
         PROFILE_ENV_ARGS+=(
             -e "INKLING2_OPT_MOE=mxfp8_only"
-            -e "INKLING2_OPT_DFLASH_LMHEAD=nvfp4"
-            -e "INKLING2_OPT_DFLASH_BACKBONE=mxfp8"
             -e "INKLING2_OPT_TARGET_DENSE=mxfp8_all"
         )
+        if [[ "$SPECULATOR" == "dflash2" ]]; then
+            PROFILE_ENV_ARGS+=(
+                -e "INKLING2_OPT_DFLASH_LMHEAD=nvfp4"
+                -e "INKLING2_OPT_DFLASH_BACKBONE=mxfp8"
+            )
+        fi
         USE_SPARSE_PREFILL_CG="true"
         ;;
     lossless)
@@ -300,7 +369,7 @@ case "$PROFILE" in
             -e "INKLING2_OPT_DFLASH_BACKBONE=mxfp8"
         )
         ;;
-    dflash2)
+    dflash2|dspark)
         USE_PERF_OPT="false"
         ;;
 esac
@@ -385,26 +454,29 @@ if [[ ${#EXTRA_ENV_ARGS[@]} -gt 0 ]]; then
     DOCKER_CMD+=("${EXTRA_ENV_ARGS[@]}")
 fi
 
-if [[ "$RUNTIME_PATCH" == "true" ]]; then
+PATCH_STEPS=()
+if [[ "$USE_DFLASH2_MOD" == "true" ]]; then
+    PATCH_STEPS+=("/opt/inkling2-mods/inkling2-dflash2/run.sh")
+fi
+if [[ "$USE_PERF_OPT" == "true" ]]; then
+    PATCH_STEPS+=("/opt/inkling2-mods/inkling2-perf-opt/run.sh")
+fi
+
+if [[ "$RUNTIME_PATCH" == "true" && ${#PATCH_STEPS[@]} -gt 0 ]]; then
+    PATCH_CMD=""
+    for step in "${PATCH_STEPS[@]}"; do
+        PATCH_CMD+="${step} && "
+    done
+    PATCH_CMD+='exec "$@"'
     DOCKER_CMD+=(
         -v "${SCRIPT_DIR}/mods:/opt/inkling2-mods:ro"
         --entrypoint bash
         "$IMAGE"
         -c
+        "$PATCH_CMD"
+        --
+        "${VLLM_ARGS[@]}"
     )
-    if [[ "$USE_PERF_OPT" == "true" ]]; then
-        DOCKER_CMD+=(
-            '/opt/inkling2-mods/inkling2-dflash2/run.sh && /opt/inkling2-mods/inkling2-perf-opt/run.sh && exec "$@"'
-            --
-            "${VLLM_ARGS[@]}"
-        )
-    else
-        DOCKER_CMD+=(
-            '/opt/inkling2-mods/inkling2-dflash2/run.sh && exec "$@"'
-            --
-            "${VLLM_ARGS[@]}"
-        )
-    fi
 else
     DOCKER_CMD+=(
         --entrypoint ""

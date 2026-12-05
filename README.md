@@ -19,6 +19,11 @@ All optimizations layer cleanly on top of the pinned upstream vLLM image (`vllm/
 ./serve.sh mxfp8
 ./serve.sh lossless
 ./serve.sh dflash2
+./serve.sh dspark
+
+# Or combine target optimizations with the bundled DSpark speculator:
+./serve.sh nvfp4 --speculator dspark
+./serve.sh mxfp8 --speculator dspark
 ```
 
 ### Option 2: Pre-patched Docker image
@@ -52,6 +57,7 @@ Controlled single-DGX-Spark measurements (GB10, SM 12.1, 119 GiB unified memory,
 
 | Profile | Coding (tok/s) | Mean Step | Sampled (tok/s) | 4-req (tok/s) | 8-req (tok/s) | Prefill 32K (tok/s) | Decode 41K (tok/s) | Notes |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `dspark` (bundled) | ~36.1 | — | — | 74.7 | — | — | — | Stock bundled DSpark speculator on pinned image (no mods); pair with `nvfp4`/`mxfp8` via `--speculator dspark` |
 | `dflash2` (baseline) | 55.8 | 59.0 ms | 50.9 | 107.9 | 178.4 | 2,851 | 47.0 | Unoptimized pinned DFlash2 |
 | `lossless` | 59.0 | 56.1 ms | 54.2 | 114.7 | 178.2 | 2,869 | 51.4 | **100% target-lossless** (4/4 exact greedy match) |
 | `mxfp8` | **73.4** | 48.9 ms | 68.4 | 126.1 | 191.1 | 3,085 | **60.1** | Best greedy coding & 41K long-context decode |
