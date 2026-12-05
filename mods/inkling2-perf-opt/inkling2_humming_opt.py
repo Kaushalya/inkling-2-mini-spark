@@ -10,9 +10,7 @@ from typing import Any
 
 import torch
 from torch import nn
-
 from vllm.model_executor.layers.linear import LinearMethodBase
-
 
 _SHARED_LOCKS: dict[torch.device, torch.Tensor] = {}
 

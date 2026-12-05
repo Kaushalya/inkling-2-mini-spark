@@ -1,17 +1,16 @@
 """Apply env-configurable SM12x optimizations to the pinned Inkling 2 Mini vLLM build."""
 
+import sys
 from importlib.metadata import version
 from importlib.util import find_spec
 from pathlib import Path
-import sys
-
 
 SUPPORTED_VLLM_VERSION = "0.1.dev25855+g7cb5dae22.cu130"
 
 PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
     "models/inkling2/nvidia/moe.py": (
         (
-            "        self.sm100 = use_sm100_kernels()\n"
+            ("        self.sm100 = use_sm100_kernels()\n"
             "        self.sm120 = current_platform.is_device_capability_family(120)\n"
             "        vllm_config = get_current_vllm_config_or_none()\n"
             "        self.humming_nvfp4 = (\n"
@@ -19,7 +18,7 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
             "            and self.nvfp4\n"
             "            and vllm_config is not None\n"
             '            and vllm_config.kernel_config.moe_backend == "humming"\n'
-            "        )\n",
+            "        )\n"),
             """        import os
         self.sm100 = use_sm100_kernels()
         self.sm120 = current_platform.is_device_capability_family(120)
@@ -40,15 +39,15 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
 """,
         ),
         (
-            "    def process_weights_after_loading(self) -> None:\n"
+            ("    def process_weights_after_loading(self) -> None:\n"
             "        if self.sm100 or (self.sm120 and not self.humming_nvfp4):\n"
-            "            return\n",
-            "    def process_weights_after_loading(self) -> None:\n"
+            "            return\n"),
+            ("    def process_weights_after_loading(self) -> None:\n"
             "        if self.sm100 or (self.sm120 and not self.humming_nvfp4 and not self.use_humming_a16):\n"
-            "            return\n",
+            "            return\n"),
         ),
         (
-            "        weights = {}\n"
+            ("        weights = {}\n"
             '        for name in ("w13", "w2"):\n'
             "            amax, denominator = self.scales(name)\n"
             "            global_scale = None\n"
@@ -65,7 +64,7 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
             "            HummingNVFP4Experts(weights, self.shapes)\n"
             "            if self.humming_nvfp4\n"
             "            else HummingExperts(weights, self.shapes, self.nvfp4)\n"
-            "        )\n",
+            "        )\n"),
             """        from .inkling2_humming_opt import (
             quantize_mxfp8_experts_to_nvfp4,
             tune_humming_experts_gb10,
@@ -105,10 +104,10 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
 """,
         ),
         (
-            "        if self.sm100 or self.sm120:\n"
-            "            src2dst, gammas, rows, tiles = routing\n",
-            "        if (self.sm100 or self.sm120) and not self.use_humming_a16:\n"
-            "            src2dst, gammas, rows, tiles = routing\n",
+            ("        if self.sm100 or self.sm120:\n"
+            "            src2dst, gammas, rows, tiles = routing\n"),
+            ("        if (self.sm100 or self.sm120) and not self.use_humming_a16:\n"
+            "            src2dst, gammas, rows, tiles = routing\n"),
         ),
         (
             "        if not (experts.sm100 or experts.sm120):\n",
@@ -117,12 +116,12 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "models/inkling2/nvidia/ops/moe_humming.py": (
         (
-            "        sorted_ids, expert_ids, count = moe_align_block_size(\n"
+            ("        sorted_ids, expert_ids, count = moe_align_block_size(\n"
             "            ids,\n"
             "            self._block_m(name, rows),\n"
             "            self.num_experts,\n"
             "            ignore_invalid_experts=True,\n"
-            "        )[:3]\n",
+            "        )[:3]\n"),
             """        bm = self._block_m(name, rows)
         use_cache = getattr(self, "_use_align_cache", None)
         if use_cache is None:
@@ -169,11 +168,11 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "model_executor/models/qwen3_dflash.py": (
         (
-            "        if self._fused_kv_weight is not None:\n"
+            ("        if self._fused_kv_weight is not None:\n"
             "            all_kv_flat = F.linear(\n"
             "                normed_context_states, self._fused_kv_weight, self._fused_kv_bias\n"
             "            )\n"
-            "            all_kv = all_kv_flat.view(num_ctx, num_layers, 2, num_kv_heads, head_dim)\n",
+            "            all_kv = all_kv_flat.view(num_ctx, num_layers, 2, num_kv_heads, head_dim)\n"),
             """        _h_kv_op = getattr(self, "_humming_fused_kv_op", None)
         if _h_kv_op is not None:
             all_kv_flat = _h_kv_op(normed_context_states)
@@ -188,8 +187,8 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "models/inkling2/nvidia/attention.py": (
         (
-            "    def process_weights_after_loading(self) -> None:\n"
-            "        self.rel_proj_shifted = shift_rel_proj(self.rel_logits_proj, self.is_local)\n",
+            ("    def process_weights_after_loading(self) -> None:\n"
+            "        self.rel_proj_shifted = shift_rel_proj(self.rel_logits_proj, self.is_local)\n"),
             """    def process_weights_after_loading(self) -> None:
         self.rel_proj_shifted = shift_rel_proj(self.rel_logits_proj, self.is_local)
         import os
@@ -222,7 +221,7 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
 """,
         ),
         (
-            "        weight = self.qkvr.weight\n"
+            ("        weight = self.qkvr.weight\n"
             "        if x_k is x_q and x_v is x_q:\n"
             "            projected = linear(x_q, weight)\n"
             "            add_linear_lora(self.qkvr, projected, x_q, range(6))\n"
@@ -231,7 +230,7 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
             "        k_end = q_side + kv_size\n"
             "        projected = linear(x_q, weight[: sum(self.q_side_splits)])\n"
             "        k = linear(x_k, weight[q_side:k_end])\n"
-            "        v = linear(x_v, weight[k_end : k_end + kv_size])\n",
+            "        v = linear(x_v, weight[k_end : k_end + kv_size])\n"),
             """        if getattr(self, "_humming_qkvr_full", None) is not None or getattr(self, "_humming_q_side", None) is not None:
             if x_k is x_q and x_v is x_q and self._humming_qkvr_full is not None:
                 projected = self._humming_qkvr_full(x_q)
@@ -267,7 +266,7 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "models/inkling2/nvidia/model.py": (
         (
-            "        if (\n"
+            ("        if (\n"
             "            self.head_dtype == torch.float32\n"
             "            and isinstance(\n"
             "                lm_head.quant_method,\n"
@@ -277,7 +276,7 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
             "        ):\n"
             "            return sm12x_bf16_gemv(\n"
             "                hidden_states, lm_head.weight, embedding_bias, out_dtype=torch.float32\n"
-            "            )\n",
+            "            )\n"),
             """        _head_mode = getattr(self, "_humming_head_mode", None)
         if _head_mode is None:
             from .inkling2_humming_opt import get_target_lmhead_mode

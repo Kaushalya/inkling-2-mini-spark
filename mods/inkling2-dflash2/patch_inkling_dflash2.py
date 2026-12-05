@@ -1,10 +1,9 @@
 """Adapt the pinned vLLM build to the Inco AI Inkling 2 Mini drafter."""
 
+import sys
 from importlib.metadata import version
 from importlib.util import find_spec
 from pathlib import Path
-import sys
-
 
 PATCHES = {
     "v1/worker/gpu/spec_decode/eagle/eagle3_utils.py": (
@@ -30,9 +29,9 @@ PATCHES = {
     "model_executor/models/qwen3_dflash2.py": (
         (
             '        draft_config = self.config.dflash_config\n        self.input_embedding_scale = float(',
-            '        draft_config = self.config.dflash_config\n'
+            ('        draft_config = self.config.dflash_config\n'
             '        self.input_embedding_norm: nn.Module | None = None\n'
-            '        self.input_embedding_scale = float(',
+            '        self.input_embedding_scale = float('),
         ),
         (
             "        return super().embed_input_ids(input_ids) * self.input_embedding_scale",
@@ -43,8 +42,8 @@ PATCHES = {
         ),
         (
             "        self.top_k = top_k\n        self.predecessor_codebook",
-            "        self.top_k = top_k\n        self.post_softcap: float | None = None\n"
-            "        self.predecessor_codebook",
+            ("        self.top_k = top_k\n        self.post_softcap: float | None = None\n"
+            "        self.predecessor_codebook"),
         ),
         (
             "        hidden = self.hidden_projection(hidden_states)\n        return _score_edges(",
