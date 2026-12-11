@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Generate the Inkling 2 Mini single-DGX-Spark TPS comparison figure.
+"""Generate the Inkling 2 Mini single-DGX-Spark TPS comparison figure with 95% CIs.
 
-Data matches docs/inkling-2-mini-optimization-benchmarks.md (Phase 1/2 sweep
-and GB10 Humming kernel tuning sweep using the same bench_inkling.py harness).
+Data matches Section 8 of docs/inkling-2-mini-optimization-benchmarks.md
+(n=5 independent runs per benchmark per profile, two-sided 95% Student-t CI, df=4).
 Uses Pillow with 2x supersampling for crisp typography and anti-aliased bars.
 """
 
@@ -10,84 +10,47 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-# Ordered progression of major experiments from docs/inkling-2-mini-optimization-benchmarks.md
+# 5-run statistical sweep (mean, 95% CI half-width) for the 4 packaged profiles
 EXPERIMENTS = [
     {
         "label": "Baseline",
         "sublabel": "dflash2 profile",
-        "packaged": True,
         "lossless": True,
-        "coding": 55.77,
-        "sampled": 50.91,
-        "dec41k": 47.03,
-        "c4": 107.91,
-        "c8": 178.35,
-    },
-    {
-        "label": "DFlash2 Quant",
-        "sublabel": "exp2 (untuned kernels)",
-        "packaged": False,
-        "lossless": True,
-        "coding": 59.04,
-        "sampled": 54.22,
-        "dec41k": 51.36,
-        "c4": 114.70,
-        "c8": 178.16,
+        "coding": (56.52, 0.42),
+        "sampled": (51.89, 1.76),
+        "dec41k": (44.39, 1.80),
+        "c4": (96.91, 7.73),
+        "c8": (156.25, 2.79),
     },
     {
         "label": "Tuned Lossless",
         "sublabel": "lossless profile (GB10 tune)",
-        "packaged": True,
         "lossless": True,
-        "coding": 63.35,
-        "sampled": 59.90,
-        "dec41k": 46.49,
-        "c4": 115.97,
-        "c8": 177.44,
-    },
-    {
-        "label": "Target Dense MXFP8",
-        "sublabel": "exp5 (BF16 lm_head)",
-        "packaged": False,
-        "lossless": False,
-        "coding": 70.88,
-        "sampled": 60.42,
-        "dec41k": 49.08,
-        "c4": 121.09,
-        "c8": 177.20,
-    },
-    {
-        "label": "Full MXFP8",
-        "sublabel": "exp6 (untuned MoE)",
-        "packaged": False,
-        "lossless": False,
-        "coding": 73.40,
-        "sampled": 68.41,
-        "dec41k": 60.11,
-        "c4": 126.10,
-        "c8": 191.10,
+        "coding": (64.66, 0.91),
+        "sampled": (61.29, 3.07),
+        "dec41k": (49.90, 2.27),
+        "c4": (105.70, 7.95),
+        "c8": (168.37, 3.78),
     },
     {
         "label": "Tuned MXFP8",
         "sublabel": "mxfp8 profile (GB10 tune)",
-        "packaged": True,
         "lossless": False,
-        "coding": 72.88,
-        "sampled": 63.58,
-        "dec41k": 56.12,
-        "c4": 121.18,
-        "c8": 182.82,
+        "coding": (73.37, 0.68),
+        "sampled": (71.35, 4.24),
+        "dec41k": (54.03, 2.80),
+        "c4": (119.75, 2.94),
+        "c8": (177.36, 12.91),
     },
     {
         "label": "Tuned NVFP4",
         "sublabel": "nvfp4 profile (GB10 tune)",
-        "packaged": True,
         "lossless": False,
-        "coding": 74.09,
-        "sampled": 73.67,
-        "dec41k": 57.47,
-        "c4": 139.40,
-        "c8": 228.79,
+        "coding": (74.25, 2.04),
+        "sampled": (76.13, 2.97),
+        "dec41k": (60.26, 1.28),
+        "c4": (133.01, 9.23),
+        "c8": (194.44, 8.58),
     },
 ]
 
@@ -99,6 +62,7 @@ GRID = (226, 232, 240)
 TEXT_DARK = (15, 23, 42)
 TEXT_MUTED = (71, 85, 105)
 TEXT_SUBTLE = (100, 116, 139)
+ERR_BAR = (15, 23, 42)
 
 # Lossless vs. Quantized badge & card accents
 LOSSLESS_BG = (236, 253, 245)       # Emerald 50
@@ -152,9 +116,27 @@ def draw_rounded_bar(
         return
     r = min(radius, int((y1 - y0) / 2), int((x1 - x0) / 2))
     draw.rounded_rectangle([x0, y0, x1, y1], radius=r, fill=color)
-    # Square off the left edge so bars sit flush on the axis
     if x1 - x0 > r:
         draw.rectangle([x0, y0, x0 + r, y1], fill=color)
+
+
+def draw_ci_whisker(
+    draw: ImageDraw.ImageDraw,
+    x_lo: float,
+    x_hi: float,
+    y_mid: float,
+    cap_half: float,
+    scale: int,
+) -> None:
+    # Subtle white halo behind dark whisker for legibility over bar fill
+    w_halo = 4 * scale
+    w_line = 2 * scale
+    draw.line([(x_lo, y_mid), (x_hi, y_mid)], fill=(255, 255, 255), width=w_halo)
+    draw.line([(x_lo, y_mid - cap_half), (x_lo, y_mid + cap_half)], fill=(255, 255, 255), width=w_halo)
+    draw.line([(x_hi, y_mid - cap_half), (x_hi, y_mid + cap_half)], fill=(255, 255, 255), width=w_halo)
+    draw.line([(x_lo, y_mid), (x_hi, y_mid)], fill=ERR_BAR, width=w_line)
+    draw.line([(x_lo, y_mid - cap_half), (x_lo, y_mid + cap_half)], fill=ERR_BAR, width=w_line)
+    draw.line([(x_hi, y_mid - cap_half), (x_hi, y_mid + cap_half)], fill=ERR_BAR, width=w_line)
 
 
 def draw_dashed_hline(
@@ -204,7 +186,7 @@ def draw_pill(
 
 def render(out_path: Path) -> None:
     scale = 2
-    W, H = 1480 * scale, 840 * scale
+    W, H = 1520 * scale, 640 * scale
     img = Image.new("RGB", (W, H), BG)
     draw = ImageDraw.Draw(img)
 
@@ -214,7 +196,7 @@ def render(out_path: Path) -> None:
     f_label = load_font(True, 14 * scale)
     f_sublabel = load_font(False, 11 * scale)
     f_badge = load_font(True, 9 * scale)
-    f_val = load_font(True, 12 * scale)
+    f_val = load_font(True, 11 * scale)
     f_tick = load_font(False, 12 * scale)
     f_legend = load_font(False, 13 * scale)
     f_footer = load_font(False, 11 * scale)
@@ -223,22 +205,22 @@ def render(out_path: Path) -> None:
     margin_x = 36 * scale
     draw.text(
         (margin_x, 22 * scale),
-        "Inkling 2 Mini on Single DGX Spark — Decode Throughput (TPS)",
+        "Inkling 2 Mini on Single DGX Spark — Decode Throughput (Mean ± 95% CI, n=5)",
         fill=TEXT_DARK,
         font=f_title,
     )
     draw.text(
         (margin_x, 56 * scale),
-        "GB10 (SM 12.1, 119 GiB) · vLLM + Inco AI DFlash2 (7 draft tokens) · Humming SM12x kernels · 262K max context",
+        "GB10 (SM 12.1, 119 GiB) · vLLM + Inco AI DFlash2 (7 draft tokens) · GB10-tuned Humming SM12x kernels · Error bars = 95% Student-t CI (df=4)",
         fill=TEXT_MUTED,
         font=f_subtitle,
     )
 
     # Two side-by-side panels
     top_y = 94 * scale
-    bottom_y = 784 * scale
+    bottom_y = 586 * scale
     gap = 24 * scale
-    left_label_w = 222 * scale
+    left_label_w = 224 * scale
     avail_w = W - 2 * margin_x - left_label_w - gap
     left_panel_w = int(avail_w * 0.54)
     right_panel_w = avail_w - left_panel_w
@@ -313,16 +295,16 @@ def render(out_path: Path) -> None:
         [("4-req concurrent", COL_C4), ("8-req concurrent", COL_C8)],
     )
 
-    # Plot areas inside panels
+    # Plot areas inside panels (extra right margin for mean ± CI (+%) labels)
     plot_top = top_y + 72 * scale
     plot_bottom = bottom_y - 34 * scale
     p1_in_x0 = p1_x0 + 18 * scale
-    p1_in_x1 = p1_x1 - 76 * scale
+    p1_in_x1 = p1_x1 - 122 * scale
     p2_in_x0 = p2_x0 + 18 * scale
-    p2_in_x1 = p2_x1 - 82 * scale
+    p2_in_x1 = p2_x1 - 126 * scale
 
     p1_max = 85.0
-    p2_max = 250.0
+    p2_max = 215.0
 
     # Gridlines & X-axis ticks
     def draw_grid(in_x0: int, in_x1: int, max_val: float, ticks: list[int]) -> None:
@@ -336,12 +318,12 @@ def render(out_path: Path) -> None:
         draw.line([(in_x0, plot_top), (in_x0, plot_bottom)], fill=(148, 163, 184), width=1 * scale)
 
     draw_grid(p1_in_x0, p1_in_x1, p1_max, [0, 20, 40, 60, 80])
-    draw_grid(p2_in_x0, p2_in_x1, p2_max, [0, 50, 100, 150, 200, 250])
+    draw_grid(p2_in_x0, p2_in_x1, p2_max, [0, 50, 100, 150, 200])
 
-    # Rows (extra gap between lossless group [0..2] and quantized group [3..6])
+    # Rows (extra gap between lossless group [0..1] and quantized group [2..3])
     n_rows = len(EXPERIMENTS)
     first_quant_idx = next(i for i, e in enumerate(EXPERIMENTS) if not e["lossless"])
-    group_gap = 18 * scale
+    group_gap = 20 * scale
     row_h = (plot_bottom - plot_top - group_gap) / n_rows
     base = EXPERIMENTS[0]
 
@@ -352,7 +334,6 @@ def render(out_path: Path) -> None:
         ry_mid = (ry0 + ry1) / 2
         is_lossless = exp["lossless"]
 
-        # Dashed group divider between lossless and quantized groups
         if idx == first_quant_idx:
             div_y = ry0 - group_gap / 2
             draw_dashed_hline(draw, margin_x, p1_x0 - 12 * scale, div_y, DIVIDER_COLOR, 1 * scale, 6 * scale, 5 * scale)
@@ -362,17 +343,13 @@ def render(out_path: Path) -> None:
             draw.line([(p1_x0 + 10 * scale, ry0), (p1_x1 - 10 * scale, ry0)], fill=(238, 242, 246), width=1 * scale)
             draw.line([(p2_x0 + 10 * scale, ry0), (p2_x1 - 10 * scale, ry0)], fill=(238, 242, 246), width=1 * scale)
 
-        # Left label card with color-coded accent bar (green = lossless, violet = quantized)
+        # Left label card with color-coded accent bar
         card_x0 = margin_x
         card_x1 = p1_x0 - 12 * scale
-        card_y0 = ry0 + 4 * scale
-        card_y1 = ry1 - 4 * scale
-        if exp["packaged"]:
-            card_bg = LOSSLESS_BG if is_lossless else QUANT_BG
-            card_border = LOSSLESS_BORDER if is_lossless else QUANT_BORDER
-        else:
-            card_bg = (248, 250, 252)
-            card_border = (226, 232, 240)
+        card_y0 = ry0 + 6 * scale
+        card_y1 = ry1 - 6 * scale
+        card_bg = LOSSLESS_BG if is_lossless else QUANT_BG
+        card_border = LOSSLESS_BORDER if is_lossless else QUANT_BORDER
         accent_col = LOSSLESS_ACCENT if is_lossless else QUANT_ACCENT
 
         draw.rounded_rectangle(
@@ -388,57 +365,63 @@ def render(out_path: Path) -> None:
             fill=accent_col,
         )
 
-        # Left Y-axis text + badge
         tx = card_x0 + 13 * scale
-        lbl_color = TEXT_DARK if exp["packaged"] else TEXT_MUTED
-        draw.text((tx, ry_mid - 27 * scale), exp["label"], fill=lbl_color, font=f_label)
+        draw.text((tx, ry_mid - 27 * scale), exp["label"], fill=TEXT_DARK, font=f_label)
         draw.text((tx, ry_mid - 10 * scale), exp["sublabel"], fill=TEXT_SUBTLE, font=f_sublabel)
         if is_lossless:
             draw_pill(draw, tx, ry_mid + 8 * scale, "LOSSLESS", LOSSLESS_BG, LOSSLESS_BORDER, LOSSLESS_TEXT, f_badge, scale)
         else:
             draw_pill(draw, tx, ry_mid + 8 * scale, "QUANTIZED", QUANT_BG, QUANT_BORDER, QUANT_TEXT, f_badge, scale)
 
-        # Panel 1: 3 bars (coding, sampled, dec41k)
-        bar_h1 = 17 * scale
-        bar_gap1 = 4 * scale
+        # Panel 1: 3 bars (coding, sampled, dec41k) with 95% CI whiskers
+        bar_h1 = 20 * scale
+        bar_gap1 = 6 * scale
         total_h1 = 3 * bar_h1 + 2 * bar_gap1
         y_start1 = ry_mid - total_h1 / 2
         p1_series = [
-            (exp["coding"], COL_CODING, base["coding"], exp["label"] in ("Tuned Lossless", "Tuned NVFP4")),
-            (exp["sampled"], COL_SAMPLED, base["sampled"], exp["label"] in ("Tuned Lossless", "Tuned NVFP4")),
-            (exp["dec41k"], COL_DEC41K, base["dec41k"], exp["label"] == "Full MXFP8"),
+            (exp["coding"], COL_CODING, base["coding"][0], exp["label"] in ("Tuned Lossless", "Tuned NVFP4")),
+            (exp["sampled"], COL_SAMPLED, base["sampled"][0], exp["label"] in ("Tuned Lossless", "Tuned NVFP4")),
+            (exp["dec41k"], COL_DEC41K, base["dec41k"][0], exp["label"] in ("Tuned Lossless", "Tuned NVFP4")),
         ]
-        for j, (val, col, bval, show_delta) in enumerate(p1_series):
+        for j, ((val, ci), col, bval, show_delta) in enumerate(p1_series):
             by0 = y_start1 + j * (bar_h1 + bar_gap1)
             by1 = by0 + bar_h1
-            bx1 = p1_in_x0 + (val / p1_max) * (p1_in_x1 - p1_in_x0)
-            draw_rounded_bar(draw, p1_in_x0, by0, bx1, by1, col, 4 * scale)
+            ym = (by0 + by1) / 2
+            bx = p1_in_x0 + (val / p1_max) * (p1_in_x1 - p1_in_x0)
+            bx_lo = p1_in_x0 + (max(0.0, val - ci) / p1_max) * (p1_in_x1 - p1_in_x0)
+            bx_hi = p1_in_x0 + ((val + ci) / p1_max) * (p1_in_x1 - p1_in_x0)
+            draw_rounded_bar(draw, p1_in_x0, by0, bx, by1, col, 4 * scale)
+            draw_ci_whisker(draw, bx_lo, bx_hi, ym, 5 * scale, scale)
             pct = (val - bval) / bval * 100.0
-            vtxt = f"{val:.1f} (+{pct:.0f}%)" if show_delta else f"{val:.1f}"
-            draw.text((bx1 + 6 * scale, by0 + 2 * scale), vtxt, fill=TEXT_DARK if show_delta else TEXT_MUTED, font=f_val)
+            vtxt = f"{val:.1f} ± {ci:.1f} (+{pct:.0f}%)" if show_delta else f"{val:.1f} ± {ci:.1f}"
+            draw.text((bx_hi + 7 * scale, by0 + 3 * scale), vtxt, fill=TEXT_DARK if show_delta else TEXT_MUTED, font=f_val)
 
-        # Panel 2: 2 bars (4-req, 8-req)
-        bar_h2 = 22 * scale
-        bar_gap2 = 6 * scale
+        # Panel 2: 2 bars (4-req, 8-req) with 95% CI whiskers
+        bar_h2 = 26 * scale
+        bar_gap2 = 8 * scale
         total_h2 = 2 * bar_h2 + bar_gap2
         y_start2 = ry_mid - total_h2 / 2
         p2_series = [
-            (exp["c4"], COL_C4, base["c4"], exp["label"] == "Tuned NVFP4"),
-            (exp["c8"], COL_C8, base["c8"], exp["label"] == "Tuned NVFP4"),
+            (exp["c4"], COL_C4, base["c4"][0], exp["label"] == "Tuned NVFP4"),
+            (exp["c8"], COL_C8, base["c8"][0], exp["label"] == "Tuned NVFP4"),
         ]
-        for j, (val, col, bval, show_delta) in enumerate(p2_series):
+        for j, ((val, ci), col, bval, show_delta) in enumerate(p2_series):
             by0 = y_start2 + j * (bar_h2 + bar_gap2)
             by1 = by0 + bar_h2
-            bx1 = p2_in_x0 + (val / p2_max) * (p2_in_x1 - p2_in_x0)
-            draw_rounded_bar(draw, p2_in_x0, by0, bx1, by1, col, 4 * scale)
+            ym = (by0 + by1) / 2
+            bx = p2_in_x0 + (val / p2_max) * (p2_in_x1 - p2_in_x0)
+            bx_lo = p2_in_x0 + (max(0.0, val - ci) / p2_max) * (p2_in_x1 - p2_in_x0)
+            bx_hi = p2_in_x0 + ((val + ci) / p2_max) * (p2_in_x1 - p2_in_x0)
+            draw_rounded_bar(draw, p2_in_x0, by0, bx, by1, col, 4 * scale)
+            draw_ci_whisker(draw, bx_lo, bx_hi, ym, 6 * scale, scale)
             pct = (val - bval) / bval * 100.0
-            vtxt = f"{val:.1f} (+{pct:.0f}%)" if show_delta else f"{val:.1f}"
-            draw.text((bx1 + 6 * scale, by0 + 4 * scale), vtxt, fill=TEXT_DARK if show_delta else TEXT_MUTED, font=f_val)
+            vtxt = f"{val:.1f} ± {ci:.1f} (+{pct:.0f}%)" if show_delta else f"{val:.1f} ± {ci:.1f}"
+            draw.text((bx_hi + 7 * scale, by0 + 6 * scale), vtxt, fill=TEXT_DARK if show_delta else TEXT_MUTED, font=f_val)
 
     # Footer
     draw.text(
         (margin_x, bottom_y + 14 * scale),
-        "Source: docs/inkling-2-mini-optimization-benchmarks.md · Matched bench_inkling.py sweep · LOSSLESS = zero extra target quant · QUANTIZED = target dense/head/coda quant · % vs. Baseline",
+        "Source: docs/inkling-2-mini-optimization-benchmarks.md (Section 8) · n=5 runs per benchmark · LOSSLESS = zero extra target quant · QUANTIZED = target dense/head/coda quant · % vs. Baseline",
         fill=TEXT_SUBTLE,
         font=f_footer,
     )

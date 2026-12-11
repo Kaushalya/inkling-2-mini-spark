@@ -212,13 +212,24 @@ Following the Phase 2 profile, we fixed `HummingNVFP4Experts.bmm` to pass actual
 | DFlash2 Draft NVFP4 `lm_head` (`200192×2304`) | `M=7` / `14` / `28` / `56` | `1061` / `1109` / `1135` / `1404 µs` | `1050` / `1063` / `1103` / `1189 µs` | **+1.0% / +4.4% / +2.9% / +18.1%** (`diff=0.0000`) |
 | DFlash2 Draft MXFP8 Backbone (6 shapes) | `M=8` / `32` / `64` | `217–253 GB/s` | `241–265 GB/s` | **+4.0% to +14.0%** |
 
-### Live End-to-End Matched Sweep (`bench_inkling.py`, Single DGX Spark GB10)
+### Live End-to-End 5-Run Statistical Sweep (`scripts/bench_5x.py`, Single DGX Spark GB10)
 
-All three GB10-tuned profiles in `serve.sh` (`lossless`, `mxfp8`, `nvfp4`) were run through the exact same frozen `bench_inkling.py` workload as Section 1:
+All four packaged `serve.sh` profiles (`dflash2`, `lossless`, `mxfp8`, `nvfp4`) were run for **`n = 5` independent repeats per benchmark** on the same host. Confidence intervals are two-sided 95% Student-$t$ intervals ($df = 4$, $t_{0.975,4} = 2.7764$).
 
-| Configuration | Coding (tok/s) | Mean Step (ms) | Acc % | TTFT (ms) | Sampled (tok/s) | 4-req (tok/s) | 8-req (tok/s) | PF 32K (tok/s) | Dec 41K (tok/s) | 41K Step | KV Capacity (tok) | Model Mem |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `baseline_humming_dflash2` (ref) | 55.77 | 59.0 | 34.3% | 217.5 | 50.91 | 107.91 | 178.35 | 2,850.5 | 47.03 | 64.3 ms | 1,450,299 | — |
-| **`tuned_lossless` (`lossless` profile)** | **63.35** (+13.6%) | **54.2** | 34.8% | 204.0 | **59.90** (+17.7%) | 115.97 | 177.44 | **3,179.0** (+11.5%) | 46.49 | 60.1 ms | 1,444,500 | 20.70 GiB |
-| **`tuned_mxfp8` (`mxfp8` profile)** | 72.88 (+30.7%) | 47.2 | 34.9% | 185.9 | 63.58 (+24.9%) | 121.18 | 182.82 | 3,099.3 (+8.7%) | 56.12 | 53.5 ms | 1,461,558 | 19.92 GiB |
-| **`tuned_nvfp4` (`nvfp4` profile)** | **74.09** (+32.8%) | **42.0** | 30.2% | **160.9** | **73.67** (+44.7%) | **139.40** (+29.2%) | **228.79** (+28.3%) | **3,295.0** (+15.6%) | **57.47** | **46.8 ms** | **1,515,462** | **17.58 GiB** |
+#### Mean ± 95% CI
+
+| Profile | Coding (tok/s) | Mean Step (ms) | Sampled (tok/s) | 4-req (tok/s) | 8-req (tok/s) | PF 32K (tok/s) | Dec 41K (tok/s) | 41K Step (ms) | Model Mem / KV Cap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `dflash2` (baseline) | 56.52 ± 0.42 | 59.8 ± 0.4 | 51.89 ± 1.76 | 96.91 ± 7.73 | 156.25 ± 2.79 | 2,748.5 ± 203.1 | 44.39 ± 1.80 | 66.2 ± 0.3 | 20.83 GiB / 1.442M |
+| **`lossless` (GB10 tune)** | **64.66 ± 0.91** (+14.4%) | 52.8 ± 0.8 | **61.29 ± 3.07** (+18.1%) | 105.70 ± 7.95 (+9.1%) | 168.37 ± 3.78 (+7.8%) | 3,261.0 ± 38.5 (+18.6%) | **49.90 ± 2.27** (+12.4%) | 58.8 ± 0.5 | 20.70 GiB / 1.443M |
+| **`mxfp8` (GB10 tune)** | 73.37 ± 0.68 (+29.8%) | 46.6 ± 0.4 | 71.35 ± 4.24 (+37.5%) | 119.75 ± 2.94 (+23.6%) | 177.36 ± 12.91 (+13.5%) | 3,221.9 ± 29.4 (+17.2%) | 54.03 ± 2.80 (+21.7%) | 52.8 ± 0.8 | 19.92 GiB / 1.462M |
+| **`nvfp4` (GB10 tune)** | **74.25 ± 2.04** (+31.4%) | **41.7 ± 1.1** | **76.13 ± 2.97** (+46.7%) | **133.01 ± 9.23** (+37.3%) | **194.44 ± 8.58** (+24.4%) | **3,283.3 ± 19.5** (+19.5%) | **60.26 ± 1.28** (+35.8%) | **46.7 ± 0.7** | **17.58 GiB / 1.508M** |
+
+#### Sample Variance ($s^2$) and Standard Deviation ($s$) Across `n = 5` Runs
+
+| Profile | Coding ($s^2$ / $s$) | Sampled ($s^2$ / $s$) | 4-req ($s^2$ / $s$) | 8-req ($s^2$ / $s$) | PF 32K ($s^2$ / $s$) | Dec 41K ($s^2$ / $s$) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `dflash2` | 0.11 / 0.34 | 2.02 / 1.42 | 38.71 / 6.22 | 5.05 / 2.25 | 26,756.4 / 163.6 | 2.11 / 1.45 |
+| `lossless` | 0.54 / 0.73 | 6.12 / 2.47 | 41.04 / 6.41 | 9.29 / 3.05 | 961.4 / 31.0 | 3.34 / 1.83 |
+| `mxfp8` | 0.30 / 0.55 | 11.67 / 3.42 | 5.60 / 2.37 | 108.12 / 10.40 | 559.1 / 23.6 | 5.07 / 2.25 |
+| `nvfp4` | 2.69 / 1.64 | 5.73 / 2.39 | 55.27 / 7.43 | 47.75 / 6.91 | 247.9 / 15.7 | 1.05 / 1.03 |

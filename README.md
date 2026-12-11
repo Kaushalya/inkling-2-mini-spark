@@ -55,15 +55,15 @@ docker build -t inkling-2-mini-spark:latest .
 
 ![Inkling 2 Mini single-DGX-Spark TPS comparison across major experiments](docs/inkling-2-mini-tps-comparison.png)
 
-Controlled single-DGX-Spark measurements (GB10, SM 12.1, 119 GiB unified memory, 262K max context):
+Controlled single-DGX-Spark measurements (**mean ± 95% CI, `n=5` runs per benchmark**, GB10 SM 12.1, 119 GiB unified memory, 262K max context):
 
-| Profile | Coding (tok/s) | Mean Step | Sampled (tok/s) | 4-req (tok/s) | 8-req (tok/s) | Prefill 32K (tok/s) | Decode 41K (tok/s) | Notes |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `dspark` (bundled) | ~36.1 | — | — | 74.7 | — | — | — | Stock bundled DSpark speculator on pinned image (no mods); pair with `nvfp4`/`mxfp8` via `--speculator dspark` |
-| `dflash2` (baseline) | 55.8 | 59.0 ms | 50.9 | 107.9 | 178.4 | 2,851 | 47.0 | Unoptimized pinned DFlash2 |
-| `lossless` | 63.4 | 54.2 ms | 59.9 | 116.0 | 177.4 | 3,179 | 46.5 | **Zero extra target quantization** + GB10-tuned Humming W4A4/MXFP8 MoE & DFlash2 kernels |
-| `mxfp8` | 72.9 | 47.2 ms | 63.6 | 121.2 | 182.8 | 3,099 | 56.1 | 8-bit target dense/head/coda + GB10-tuned Humming kernels (untuned `exp6`: 73.4 coding, 60.1 @ 41K) |
-| `nvfp4` | **74.1** | **42.0 ms** | **73.7** | **139.4** | **228.8** | **3,295** | **57.5** | Fastest overall across coding, sampled, 4/8-req concurrency, & 32K prefill; lowest weight footprint (17.58 GiB, 1.515M KV tok) |
+| Profile | Precision | Coding (tok/s) | Mean Step | Sampled (tok/s) | 4-req (tok/s) | 8-req (tok/s) | Prefill 32K (tok/s) | Decode 41K (tok/s) | Notes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `dspark` | Lossless | ~36.1 | — | — | 74.7 | — | — | — | Stock bundled DSpark speculator (no mods); pair with `nvfp4`/`mxfp8` via `--speculator dspark` |
+| `dflash2` | Lossless | 56.5 ± 0.4 | 59.8 ms | 51.9 ± 1.8 | 96.9 ± 7.7 | 156.3 ± 2.8 | 2,749 ± 203 | 44.4 ± 1.8 | Unoptimized pinned DFlash2 baseline |
+| `lossless` | Lossless | 64.7 ± 0.9 | 52.8 ms | 61.3 ± 3.1 | 105.7 ± 8.0 | 168.4 ± 3.8 | 3,261 ± 39 | 49.9 ± 2.3 | **Zero extra target quantization** + GB10-tuned Humming W4A4/MXFP8 MoE & DFlash2 kernels |
+| `mxfp8` | Quantized | 73.4 ± 0.7 | 46.6 ms | 71.4 ± 4.2 | 119.8 ± 2.9 | 177.4 ± 12.9 | 3,222 ± 29 | 54.0 ± 2.8 | 8-bit target dense/head/coda + GB10-tuned Humming kernels |
+| `nvfp4` | Quantized | **74.3 ± 2.0** | **41.7 ms** | **76.1 ± 3.0** | **133.0 ± 9.2** | **194.4 ± 8.6** | **3,283 ± 20** | **60.3 ± 1.3** | Fastest across every workload; lowest weight footprint (17.58 GiB, 1.508M KV tok) |
 
 See the full benchmark sweep, kernel profile, and quality verification results in:
 - [docs/inkling-2-mini-optimization-benchmarks.md](docs/inkling-2-mini-optimization-benchmarks.md)
@@ -83,7 +83,8 @@ See the full benchmark sweep, kernel profile, and quality verification results i
 │   ├── inkling-2-mini-optimization-benchmarks.md # Full 17-config sweep & CUDA kernel profile
 │   └── inkling-2-mini-spark-findings.html        # Interactive HTML benchmark report
 ├── scripts/
-│   └── plot_benchmarks.py                        # Reproducible generator for the TPS figure
+│   ├── bench_5x.py                               # 5-run statistical benchmark suite (mean, variance, 95% CI)
+│   └── plot_benchmarks.py                        # Reproducible generator for the TPS figure with 95% CI bars
 └── tests/
     ├── test_inkling2_dflash2_mod.sh              # Unit test for DFlash2 adapter patcher
     ├── test_inkling2_perf_opt_mod.sh             # Unit test for SM12x optimization patcher
