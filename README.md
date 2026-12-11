@@ -53,6 +53,8 @@ docker build -t inkling-2-mini-spark:latest .
 
 ## Optimization Profiles
 
+![Inkling 2 Mini single-DGX-Spark TPS comparison across major experiments](docs/inkling-2-mini-tps-comparison.png)
+
 Controlled single-DGX-Spark measurements (GB10, SM 12.1, 119 GiB unified memory, 262K max context):
 
 | Profile | Coding (tok/s) | Mean Step | Sampled (tok/s) | 4-req (tok/s) | 8-req (tok/s) | Prefill 32K (tok/s) | Decode 41K (tok/s) | Notes |
@@ -77,8 +79,11 @@ See the full benchmark sweep, kernel profile, and quality verification results i
 │   ├── inkling2-dflash2/                         # DFlash2 adapter for Inkling 2 Mini loop captures
 │   └── inkling2-perf-opt/                        # Env-configurable Humming SM12x quantization & tuning
 ├── docs/
+│   ├── inkling-2-mini-tps-comparison.png         # TPS progression chart across major experiments
 │   ├── inkling-2-mini-optimization-benchmarks.md # Full 17-config sweep & CUDA kernel profile
 │   └── inkling-2-mini-spark-findings.html        # Interactive HTML benchmark report
+├── scripts/
+│   └── plot_benchmarks.py                        # Reproducible generator for the TPS figure
 └── tests/
     ├── test_inkling2_dflash2_mod.sh              # Unit test for DFlash2 adapter patcher
     ├── test_inkling2_perf_opt_mod.sh             # Unit test for SM12x optimization patcher
