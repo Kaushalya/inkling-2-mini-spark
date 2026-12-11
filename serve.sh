@@ -353,6 +353,8 @@ case "$PROFILE" in
     mxfp8)
         PROFILE_ENV_ARGS+=(
             -e "INKLING2_OPT_MOE=mxfp8_only"
+            -e "INKLING2_OPT_W4A4_TUNE=1"
+            -e "INKLING2_OPT_MXFP8_MOE_TUNE=1"
             -e "INKLING2_OPT_TARGET_DENSE=mxfp8_all"
         )
         if [[ "$SPECULATOR" == "dflash2" ]]; then
@@ -365,6 +367,9 @@ case "$PROFILE" in
         ;;
     lossless)
         PROFILE_ENV_ARGS+=(
+            -e "INKLING2_OPT_MOE=mxfp8_only"
+            -e "INKLING2_OPT_W4A4_TUNE=1"
+            -e "INKLING2_OPT_MXFP8_MOE_TUNE=1"
             -e "INKLING2_OPT_DFLASH_LMHEAD=nvfp4"
             -e "INKLING2_OPT_DFLASH_BACKBONE=mxfp8"
         )

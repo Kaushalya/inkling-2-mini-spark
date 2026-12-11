@@ -59,9 +59,28 @@ fixtures = {
             else HummingExperts(weights, self.shapes, self.nvfp4)
         )
 
+    def _gemm(self, quantized, name: str, tiles, plan, projection: int):
+        if self.humming_nvfp4:
+            assert isinstance(self.humming, HummingNVFP4Experts)
+            return self.humming.bmm(quantized, name, tiles, plan)
+        return None
+
     def forward(self):
         if self.sm100 or self.sm120:
             src2dst, gammas, rows, tiles = routing
+            gate_up = self._gemm(quantized, "w13", tiles, plan, 0)
+            m = plan.max_ctas
+            activated = swiglu_quantize(
+                gate_up,
+                gammas,
+                self.gate_cap,
+                self.up_cap,
+                (rows, tiles[2 * m + 2 :], tiles[:m]),
+                plan.tile,
+                *self.scales("w2"),
+            )
+            del gate_up
+            down = self._gemm(activated, "w2", tiles, plan, 1)
 
 class Inkling2MoE:
     def forward(self):
@@ -69,14 +88,25 @@ class Inkling2MoE:
             return None
 """,
     "models/inkling2/nvidia/ops/moe_humming.py": """class HummingNVFP4Experts:
-    def bmm(self, name, ids, rows):
+    def bmm(
+        self,
+        quantized: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        name: str,
+        tiles: torch.Tensor,
+        plan: ExpertPlan,
+    ) -> torch.Tensor:
+        ids = tiles
+        rows = plan
         sorted_ids, expert_ids, count = moe_align_block_size(
             ids,
             self._block_m(name, rows),
             self.num_experts,
             ignore_invalid_experts=True,
         )[:3]
-        return sorted_ids, expert_ids, count
+        return humming_forward(
+            config,
+            valid_shape_m=rows,
+        )
 """,
     "v1/worker/gpu/spec_decode/dflash/utils.py": """def load_dflash_model(target_model, vllm_config):
     dflash_model = None
@@ -162,15 +192,25 @@ except ValueError:
 import os
 import types
 
-# 1. Verify moe_humming.py alignment cache: hits on w2, clears _last_align, gated by env.
-moe_humming_ns = {}
+# 1. Verify moe_humming.py alignment cache & valid_rows forwarding.
+moe_humming_ns = {
+    "torch": types.SimpleNamespace(Tensor=object),
+    "ExpertPlan": object,
+    "config": None,
+}
 align_calls = []
+forward_calls = []
 
 def fake_align(ids, bm, num_experts, ignore_invalid_experts=True):
     align_calls.append((ids.data_ptr(), bm))
     return ("sorted", "experts", "count", "extra")
 
+def fake_humming_forward(config, valid_shape_m=None):
+    forward_calls.append(valid_shape_m)
+    return ("out", valid_shape_m)
+
 moe_humming_ns["moe_align_block_size"] = fake_align
+moe_humming_ns["humming_forward"] = fake_humming_forward
 exec((root / "models/inkling2/nvidia/ops/moe_humming.py").read_text(), moe_humming_ns)
 
 class FakeTensor:
@@ -211,26 +251,36 @@ exp = moe_humming_ns["HummingNVFP4Experts"]()
 exp.num_experts = 128
 exp._block_m = lambda name, rows: 16
 
-for k in ("INKLING2_OPT_MOE", "INKLING2_OPT_DFLASH_LMHEAD", "INKLING2_OPT_DFLASH_BACKBONE", "INKLING2_OPT_TARGET_DENSE"):
+for k in (
+    "INKLING2_OPT_MOE",
+    "INKLING2_OPT_W4A4_TUNE",
+    "INKLING2_OPT_MXFP8_MOE_TUNE",
+    "INKLING2_OPT_DFLASH_LMHEAD",
+    "INKLING2_OPT_DFLASH_BACKBONE",
+    "INKLING2_OPT_TARGET_DENSE",
+):
     os.environ.pop(k, None)
 
 # Without INKLING2_OPT_* env vars, alignment cache is disabled.
 ids_t = FakeTensor(1001)
-exp.bmm("w13", ids_t, 8)
-exp.bmm("w2", ids_t, 8)
+exp.bmm((), "w13", ids_t, 8, valid_rows=64)
+exp.bmm((), "w2", ids_t, 8, valid_rows=64)
 assert len(align_calls) == 2, f"Expected 2 align calls without opt env, got {len(align_calls)}"
+assert forward_calls == [64, 64], f"Expected valid_rows=64 forwarded, got {forward_calls}"
 assert getattr(exp, "_last_align", None) is None
 
 # With INKLING2_OPT_MOE set, w2 hits cache and clears _last_align.
 align_calls.clear()
+forward_calls.clear()
 exp2 = moe_humming_ns["HummingNVFP4Experts"]()
 exp2.num_experts = 128
 exp2._block_m = lambda name, rows: 16
 os.environ["INKLING2_OPT_MOE"] = "coda_nvfp4"
-exp2.bmm("w13", ids_t, 8)
+exp2.bmm((), "w13", ids_t, 8, valid_rows=128)
 assert exp2._last_align is not None
-exp2.bmm("w2", ids_t, 8)
+exp2.bmm((), "w2", ids_t, 8, valid_rows=128)
 assert len(align_calls) == 1, f"Expected 1 align call with cache, got {len(align_calls)}"
+assert forward_calls == [128, 128], f"Expected valid_rows=128 forwarded, got {forward_calls}"
 assert exp2._last_align is None, "_last_align should be cleared after w2"
 
 # 2. Verify attention.py preserves add_linear_lora on both fused and split paths.
@@ -332,6 +382,36 @@ lp.head_dtype = "float32"
 res = lp._apply_head(untied_head, FakeTensor(1, val=2.0), FakeTensor(2, val=5.0))
 assert res.val == 7.0, f"Expected embedding_bias to be added (7.0), got {res.val}"
 assert lp._humming_head_mode == "nvfp4"
+
+# 5. Verify GB10 Humming kernel tuning tables (W4A4 MoE, MXFP8 MoE, and dense NVFP4/MXFP8).
+os.environ["INKLING2_OPT_W4A4_TUNE"] = "1"
+os.environ["INKLING2_OPT_MXFP8_MOE_TUNE"] = "1"
+w4a4_mock = types.SimpleNamespace(
+    tunings={"w13": [[0, 4, {"use_stream_k": True}]], "w2": [[0, 4, {"use_stream_k": True}]]},
+    tuning_strs={},
+)
+opt_mod.tune_humming_experts_gb10(w4a4_mock, nvfp4=True, is_w4a4=True)
+assert len(w4a4_mock.tunings["w13"]) == 7 and len(w4a4_mock.tunings["w2"]) == 7
+assert w4a4_mock.tunings["w13"][1][2]["block_shape"] == [32, 256, 128]
+assert w4a4_mock.tunings["w2"][1][2]["num_ctas_per_sm"] == 3
+
+mxfp8_mock = types.SimpleNamespace(
+    tunings={"w13": [[0, 2, {"use_stream_k": True}]], "w2": [[0, 2, {"use_stream_k": True}]]},
+    tuning_strs={},
+)
+opt_mod.tune_humming_experts_gb10(mxfp8_mock, nvfp4=False, is_w4a4=False)
+assert len(mxfp8_mock.tunings["w13"]) == 6 and len(mxfp8_mock.tunings["w2"]) == 6
+assert mxfp8_mock.tunings["w13"][1][2]["block_shape"] == [16, 256, 64]
+
+dense_nvfp4_head = [[1, 8, {}], [9, 16, {}], [17, 32, {}], [33, 64, {}]]
+opt_mod._tune_dense_gb10(dense_nvfp4_head, mode="nvfp4", pad_n=200192, pad_k=2304)
+assert dense_nvfp4_head[1][2]["block_shape"] == [16, 256, 128]
+assert dense_nvfp4_head[1][2]["use_tma"] is False
+
+dense_mxfp8_bb = [[1, 8, {}], [9, 16, {}]]
+opt_mod._tune_dense_gb10(dense_mxfp8_bb, mode="mxfp8", pad_n=13824, pad_k=2304)
+assert dense_mxfp8_bb[0][2]["block_shape"] == [8, 256, 32]
+assert dense_mxfp8_bb[0][2]["use_tma"] is True
 PY
 
 echo "[PASS] inkling2-perf-opt mod applies cleanly, is idempotent, fails closed, and passes runtime checks"

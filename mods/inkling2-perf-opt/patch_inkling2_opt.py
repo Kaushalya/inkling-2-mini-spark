@@ -104,10 +104,65 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
 """,
         ),
         (
-            ("        if self.sm100 or self.sm120:\n"
-            "            src2dst, gammas, rows, tiles = routing\n"),
-            ("        if (self.sm100 or self.sm120) and not self.use_humming_a16:\n"
-            "            src2dst, gammas, rows, tiles = routing\n"),
+            (
+                "    def _gemm(self, quantized, name: str, tiles, plan, projection: int):\n"
+                "        if self.humming_nvfp4:\n"
+                "            assert isinstance(self.humming, HummingNVFP4Experts)\n"
+                "            return self.humming.bmm(quantized, name, tiles, plan)\n"
+            ),
+            (
+                "    def _gemm(\n"
+                "        self,\n"
+                "        quantized,\n"
+                "        name: str,\n"
+                "        tiles,\n"
+                "        plan,\n"
+                "        projection: int,\n"
+                "        valid_rows: int | None = None,\n"
+                "    ):\n"
+                "        if self.humming_nvfp4:\n"
+                "            assert isinstance(self.humming, HummingNVFP4Experts)\n"
+                "            return self.humming.bmm(\n"
+                "                quantized, name, tiles, plan, valid_rows=valid_rows\n"
+                "            )\n"
+            ),
+        ),
+        (
+            (
+                "        if self.sm100 or self.sm120:\n"
+                "            src2dst, gammas, rows, tiles = routing\n"
+                '            gate_up = self._gemm(quantized, "w13", tiles, plan, 0)\n'
+                "            m = plan.max_ctas\n"
+                "            activated = swiglu_quantize(\n"
+                "                gate_up,\n"
+                "                gammas,\n"
+                "                self.gate_cap,\n"
+                "                self.up_cap,\n"
+                "                (rows, tiles[2 * m + 2 :], tiles[:m]),\n"
+                "                plan.tile,\n"
+                '                *self.scales("w2"),\n'
+                "            )\n"
+                "            del gate_up\n"
+                '            down = self._gemm(activated, "w2", tiles, plan, 1)\n'
+            ),
+            (
+                "        if (self.sm100 or self.sm120) and not self.use_humming_a16:\n"
+                "            src2dst, gammas, rows, tiles = routing\n"
+                "            valid_rows = x.shape[0] * self.topk\n"
+                '            gate_up = self._gemm(quantized, "w13", tiles, plan, 0, valid_rows=valid_rows)\n'
+                "            m = plan.max_ctas\n"
+                "            activated = swiglu_quantize(\n"
+                "                gate_up,\n"
+                "                gammas,\n"
+                "                self.gate_cap,\n"
+                "                self.up_cap,\n"
+                "                (rows, tiles[2 * m + 2 :], tiles[:m]),\n"
+                "                plan.tile,\n"
+                '                *self.scales("w2"),\n'
+                "            )\n"
+                "            del gate_up\n"
+                '            down = self._gemm(activated, "w2", tiles, plan, 1, valid_rows=valid_rows)\n'
+            ),
         ),
         (
             "        if not (experts.sm100 or experts.sm120):\n",
@@ -116,13 +171,37 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "models/inkling2/nvidia/ops/moe_humming.py": (
         (
-            ("        sorted_ids, expert_ids, count = moe_align_block_size(\n"
-            "            ids,\n"
-            "            self._block_m(name, rows),\n"
-            "            self.num_experts,\n"
-            "            ignore_invalid_experts=True,\n"
-            "        )[:3]\n"),
-            """        bm = self._block_m(name, rows)
+            (
+                "    def bmm(\n"
+                "        self,\n"
+                "        quantized: tuple[torch.Tensor, torch.Tensor, torch.Tensor],\n"
+                "        name: str,\n"
+                "        tiles: torch.Tensor,\n"
+                "        plan: ExpertPlan,\n"
+                "    ) -> torch.Tensor:\n"
+            ),
+            (
+                "    def bmm(\n"
+                "        self,\n"
+                "        quantized: tuple[torch.Tensor, torch.Tensor, torch.Tensor],\n"
+                "        name: str,\n"
+                "        tiles: torch.Tensor,\n"
+                "        plan: ExpertPlan,\n"
+                "        valid_rows: int | None = None,\n"
+                "    ) -> torch.Tensor:\n"
+            ),
+        ),
+        (
+            (
+                "        sorted_ids, expert_ids, count = moe_align_block_size(\n"
+                "            ids,\n"
+                "            self._block_m(name, rows),\n"
+                "            self.num_experts,\n"
+                "            ignore_invalid_experts=True,\n"
+                "        )[:3]\n"
+            ),
+            """        m_select = valid_rows if valid_rows is not None else rows
+        bm = self._block_m(name, m_select)
         use_cache = getattr(self, "_use_align_cache", None)
         if use_cache is None:
             import os
@@ -130,6 +209,8 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
                 os.environ.get(k, "").strip()
                 for k in (
                     "INKLING2_OPT_MOE",
+                    "INKLING2_OPT_W4A4_TUNE",
+                    "INKLING2_OPT_MXFP8_MOE_TUNE",
                     "INKLING2_OPT_DFLASH_LMHEAD",
                     "INKLING2_OPT_DFLASH_BACKBONE",
                     "INKLING2_OPT_TARGET_DENSE",
@@ -153,6 +234,10 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
             elif name == "w2":
                 self._last_align = None
 """,
+        ),
+        (
+            "            valid_shape_m=rows,\n",
+            "            valid_shape_m=m_select,\n",
         ),
     ),
     "v1/worker/gpu/spec_decode/dflash/utils.py": (

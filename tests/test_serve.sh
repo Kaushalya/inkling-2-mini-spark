@@ -57,17 +57,20 @@ assert_contains "$out" "incoai/Inkling-2-Mini-DFlash2" "nvfp4 draft model"
 # 2. mxfp8 profile
 out="$("$SERVE" mxfp8 --dry-run)"
 assert_contains "$out" "INKLING2_OPT_MOE=mxfp8_only" "mxfp8 moe"
+assert_contains "$out" "INKLING2_OPT_W4A4_TUNE=1" "mxfp8 w4a4 tune"
+assert_contains "$out" "INKLING2_OPT_MXFP8_MOE_TUNE=1" "mxfp8 moe tune"
 assert_contains "$out" "INKLING2_OPT_DFLASH_LMHEAD=nvfp4" "mxfp8 draft head"
 assert_contains "$out" "INKLING2_OPT_DFLASH_BACKBONE=mxfp8" "mxfp8 draft backbone"
 assert_contains "$out" "INKLING2_OPT_TARGET_DENSE=mxfp8_all" "mxfp8 target dense"
 assert_contains "$out" "prefill_cudagraph_capture_token_sizes" "mxfp8 sparse prefill CG"
-assert_not_contains "$out" "INKLING2_OPT_W4A4_TUNE" "mxfp8 no w4a4 tune"
 
 # 3. lossless profile
 out="$("$SERVE" lossless --dry-run)"
+assert_contains "$out" "INKLING2_OPT_MOE=mxfp8_only" "lossless moe"
+assert_contains "$out" "INKLING2_OPT_W4A4_TUNE=1" "lossless w4a4 tune"
+assert_contains "$out" "INKLING2_OPT_MXFP8_MOE_TUNE=1" "lossless mxfp8 moe tune"
 assert_contains "$out" "INKLING2_OPT_DFLASH_LMHEAD=nvfp4" "lossless draft head"
 assert_contains "$out" "INKLING2_OPT_DFLASH_BACKBONE=mxfp8" "lossless draft backbone"
-assert_not_contains "$out" "INKLING2_OPT_MOE" "lossless no moe opt"
 assert_not_contains "$out" "INKLING2_OPT_TARGET_DENSE" "lossless no target dense opt"
 assert_not_contains "$out" "prefill_cudagraph_capture_token_sizes" "lossless no sparse prefill CG"
 
