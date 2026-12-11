@@ -40,57 +40,79 @@ CODE_SYSTEM = (
 CODE_TASKS = [
     (
         "python_ttl_lru",
-        "Write a Python 3 module implementing a thread-safe, bounded LRU "
-        "cache with per-entry TTL. Use only the standard library. Include type hints, "
-        "get, set, delete, clear, capacity eviction, lazy expiry, cache statistics, and "
-        "comprehensive unittest tests with a controllable clock. Return only the full "
-        "module source code.",
+        (
+            "Write a Python 3 module implementing a thread-safe, bounded LRU "
+            "cache with per-entry TTL. Use only the standard library. Include type hints, "
+            "get, set, delete, clear, capacity eviction, lazy expiry, cache statistics, and "
+            "comprehensive unittest tests with a controllable clock. Return only the full "
+            "module source code."
+        ),
     ),
     (
         "typescript_async_map",
-        "Write a strict TypeScript implementation of an asynchronous "
-        "map function with a configurable concurrency limit. It must preserve input "
-        "order, stop scheduling after the first failure, support AbortSignal, clean up "
-        "listeners, and handle synchronous callback exceptions. Include dependency-free "
-        "tests and return only the complete source code.",
+        (
+            "Write a strict TypeScript implementation of an asynchronous "
+            "map function with a configurable concurrency limit. It must preserve input "
+            "order, stop scheduling after the first failure, support AbortSignal, clean up "
+            "listeners, and handle synchronous callback exceptions. Include dependency-free "
+            "tests and return only the complete source code."
+        ),
     ),
     (
         "rust_log_aggregator",
-        "Write a Rust program using only the standard library that parses "
-        "streaming web-server log lines, rejects malformed records without panicking, "
-        "and aggregates request counts, byte totals, status classes, and the ten busiest "
-        "paths. Define clear data types, avoid unnecessary allocation, include unit "
-        "tests, and return only the complete source code.",
+        (
+            "Write a Rust program using only the standard library that parses "
+            "streaming web-server log lines, rejects malformed records without panicking, "
+            "and aggregates request counts, byte totals, status classes, and the ten busiest "
+            "paths. Define clear data types, avoid unnecessary allocation, include unit "
+            "tests, and return only the complete source code."
+        ),
     ),
     (
         "postgres_event_analytics",
-        "Write a PostgreSQL migration for users and immutable product "
-        "events, including constraints, partitioning by month, appropriate indexes, and "
-        "safe creation of the next partition. Then provide SQL queries for daily active "
-        "users, a seven-day rolling average, and weekly signup-cohort retention. Include "
-        "SQL comments and return only executable SQL.",
+        (
+            "Write a PostgreSQL migration for users and immutable product "
+            "events, including constraints, partitioning by month, appropriate indexes, and "
+            "safe creation of the next partition. Then provide SQL queries for daily active "
+            "users, a seven-day rolling average, and weekly signup-cohort retention. Include "
+            "SQL comments and return only executable SQL."
+        ),
     ),
 ]
 
 SAMPLED_PROMPTS = [
-    "Explain how speculative decoding improves autoregressive language-model inference. "
-    "Discuss draft acceptance, verification cost, mean accepted length, time to first token, "
-    "and output-token throughput with a worked numerical example.",
-    "Write a Python implementation of a lock-free ring buffer and explain memory ordering "
-    "guarantees, false sharing, and cache-line padding in detail.",
-    "Design a fault-tolerant distributed rate limiter using token buckets and Redis. "
-    "Analyze clock skew, atomic Lua scripts, failover modes, and tail latency tradeoffs.",
+    (
+        "Explain how speculative decoding improves autoregressive language-model inference. "
+        "Discuss draft acceptance, verification cost, mean accepted length, time to first token, "
+        "and output-token throughput with a worked numerical example."
+    ),
+    (
+        "Write a Python implementation of a lock-free ring buffer and explain memory ordering "
+        "guarantees, false sharing, and cache-line padding in detail."
+    ),
+    (
+        "Design a fault-tolerant distributed rate limiter using token buckets and Redis. "
+        "Analyze clock skew, atomic Lua scripts, failover modes, and tail latency tradeoffs."
+    ),
 ]
 
 CONC_PROMPTS = [
-    "Explain B-tree vs LSM-tree storage engines in databases, covering write amplification, "
-    "read amplification, compaction strategies, and bloom filters.",
-    "Write a concise guide to Linux epoll internals, edge-triggered vs level-triggered modes, "
-    "and thundering herd mitigation.",
-    "Explain how CUDA warp scheduling, shared memory bank conflicts, and memory coalescing "
-    "affect GEMM kernel throughput.",
-    "Design a consistent hashing ring with virtual nodes in Python and analyze key movement "
-    "when nodes join or leave.",
+    (
+        "Explain B-tree vs LSM-tree storage engines in databases, covering write amplification, "
+        "read amplification, compaction strategies, and bloom filters."
+    ),
+    (
+        "Write a concise guide to Linux epoll internals, edge-triggered vs level-triggered modes, "
+        "and thundering herd mitigation."
+    ),
+    (
+        "Explain how CUDA warp scheduling, shared memory bank conflicts, and memory coalescing "
+        "affect GEMM kernel throughput."
+    ),
+    (
+        "Design a consistent hashing ring with virtual nodes in Python and analyze key movement "
+        "when nodes join or leave."
+    ),
 ]
 
 SPEC_COUNTERS = {
@@ -129,14 +151,11 @@ def get_json(url: str, timeout: float = 30.0) -> dict[str, Any]:
 
 
 def fetch_spec_metrics(base_url: str) -> dict[str, float] | None:
-    metrics_url = base_url.rstrip("/")
-    if metrics_url.endswith("/v1"):
-        metrics_url = metrics_url[:-3]
-    metrics_url += "/metrics"
+    metrics_url = base_url.rstrip("/").removesuffix("/v1") + "/metrics"
     try:
         with urlopen(Request(metrics_url), timeout=15.0) as resp:
             text = resp.read().decode("utf-8", errors="replace")
-    except Exception:
+    except (OSError, ValueError):
         return None
     names_to_keys = {v: k for k, v in SPEC_COUNTERS.items()}
     out = {k: 0.0 for k in SPEC_COUNTERS}
@@ -414,7 +433,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             pf_pts.append(res["prompt_tokens"])
             print(f"  run {rep}/{n_runs}: {res['prefill_tps']:.1f} tok/s (pt={res['prompt_tokens']})", flush=True)
     pf_stats = summarize(pf_samples)
-    pf_stats["mean_prompt_tokens"] = int(round(statistics.fmean(pf_pts)))
+    pf_stats["mean_prompt_tokens"] = round(statistics.fmean(pf_pts))
     print(
         f"  => Prefill 32K: {pf_stats['mean']:.1f} ± {pf_stats['ci95']:.1f} tok/s "
         f"(var={pf_stats['variance']:.1f}, std={pf_stats['std']:.1f})",
