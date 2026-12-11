@@ -104,3 +104,9 @@ No GPU or Docker daemon is required to run the unit tests:
 ./tests/test_inkling2_perf_opt_mod.sh
 ./tests/test_serve.sh
 ```
+
+To enable the tracked `pre-push` hook (runs `ruff check .` plus shell/Python syntax checks before every push):
+
+```bash
+git config core.hooksPath .githooks
+```

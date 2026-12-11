@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+if command -v ruff >/dev/null 2>&1; then
+    RUFF_CMD=(ruff)
+elif command -v uvx >/dev/null 2>&1; then
+    RUFF_CMD=(uvx ruff)
+else
+    echo "[pre-push] Error: 'ruff' (or 'uvx') is not installed." >&2
+    echo "[pre-push] Install ruff (e.g. 'pip install ruff' or 'curl -LsSf https://astral.sh/ruff/install.sh | sh') or bypass with 'git push --no-verify'." >&2
+    exit 1
+fi
+
+echo "[pre-push] Running ruff check..."
+"${RUFF_CMD[@]}" check .
+
+echo "[pre-push] Checking shell and Python syntax..."
+bash -n serve.sh mods/*/*.sh tests/*.sh .githooks/pre-push
+python3 -B -m py_compile mods/*/*.py scripts/*.py
