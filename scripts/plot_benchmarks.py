@@ -2,7 +2,8 @@
 """Generate the Inkling 2 Mini single-DGX-Spark TPS comparison figure.
 
 Data matches docs/inkling-2-mini-optimization-benchmarks.md (Phase 1/2 sweep
-and GB10 Humming kernel tuning A/B sweep). Uses Pillow with 2x supersampling.
+and GB10 Humming kernel tuning sweep using the same bench_inkling.py harness).
+Uses Pillow with 2x supersampling for crisp typography and anti-aliased bars.
 """
 
 from pathlib import Path
@@ -38,11 +39,11 @@ EXPERIMENTS = [
         "sublabel": "lossless profile (GB10 tune)",
         "packaged": True,
         "lossless": True,
-        "coding": 63.14,
-        "sampled": None,
-        "dec41k": None,
-        "c4": 126.63,
-        "c8": 213.82,
+        "coding": 63.35,
+        "sampled": 59.90,
+        "dec41k": 46.49,
+        "c4": 115.97,
+        "c8": 177.44,
     },
     {
         "label": "Target Dense MXFP8",
@@ -57,8 +58,8 @@ EXPERIMENTS = [
     },
     {
         "label": "Full MXFP8",
-        "sublabel": "mxfp8 profile (exp6)",
-        "packaged": True,
+        "sublabel": "exp6 (untuned MoE)",
+        "packaged": False,
         "lossless": False,
         "coding": 73.40,
         "sampled": 68.41,
@@ -67,26 +68,26 @@ EXPERIMENTS = [
         "c8": 191.10,
     },
     {
-        "label": "MXFP8 + NVFP4 Coda",
-        "sublabel": "exp15 (hybrid MoE)",
-        "packaged": False,
-        "lossless": False,
-        "coding": 73.23,
-        "sampled": 63.36,
-        "dec41k": 57.69,
-        "c4": 137.01,
-        "c8": 204.59,
-    },
-    {
-        "label": "Full NVFP4 + Tune",
-        "sublabel": "nvfp4 profile (exp14)",
+        "label": "Tuned MXFP8",
+        "sublabel": "mxfp8 profile (GB10 tune)",
         "packaged": True,
         "lossless": False,
-        "coding": 71.96,
-        "sampled": 75.97,
-        "dec41k": 58.36,
-        "c4": 140.30,
-        "c8": 207.94,
+        "coding": 72.88,
+        "sampled": 63.58,
+        "dec41k": 56.12,
+        "c4": 121.18,
+        "c8": 182.82,
+    },
+    {
+        "label": "Tuned NVFP4",
+        "sublabel": "nvfp4 profile (GB10 tune)",
+        "packaged": True,
+        "lossless": False,
+        "coding": 74.09,
+        "sampled": 73.67,
+        "dec41k": 57.47,
+        "c4": 139.40,
+        "c8": 228.79,
     },
 ]
 
@@ -214,7 +215,6 @@ def render(out_path: Path) -> None:
     f_sublabel = load_font(False, 11 * scale)
     f_badge = load_font(True, 9 * scale)
     f_val = load_font(True, 12 * scale)
-    f_na = load_font(False, 11 * scale)
     f_tick = load_font(False, 12 * scale)
     f_legend = load_font(False, 13 * scale)
     f_footer = load_font(False, 11 * scale)
@@ -319,10 +319,10 @@ def render(out_path: Path) -> None:
     p1_in_x0 = p1_x0 + 18 * scale
     p1_in_x1 = p1_x1 - 76 * scale
     p2_in_x0 = p2_x0 + 18 * scale
-    p2_in_x1 = p2_x1 - 78 * scale
+    p2_in_x1 = p2_x1 - 82 * scale
 
     p1_max = 85.0
-    p2_max = 235.0
+    p2_max = 250.0
 
     # Gridlines & X-axis ticks
     def draw_grid(in_x0: int, in_x1: int, max_val: float, ticks: list[int]) -> None:
@@ -336,7 +336,7 @@ def render(out_path: Path) -> None:
         draw.line([(in_x0, plot_top), (in_x0, plot_bottom)], fill=(148, 163, 184), width=1 * scale)
 
     draw_grid(p1_in_x0, p1_in_x1, p1_max, [0, 20, 40, 60, 80])
-    draw_grid(p2_in_x0, p2_in_x1, p2_max, [0, 50, 100, 150, 200])
+    draw_grid(p2_in_x0, p2_in_x1, p2_max, [0, 50, 100, 150, 200, 250])
 
     # Rows (extra gap between lossless group [0..2] and quantized group [3..6])
     n_rows = len(EXPERIMENTS)
@@ -404,16 +404,13 @@ def render(out_path: Path) -> None:
         total_h1 = 3 * bar_h1 + 2 * bar_gap1
         y_start1 = ry_mid - total_h1 / 2
         p1_series = [
-            (exp["coding"], COL_CODING, base["coding"], exp["label"] in ("Tuned Lossless", "Full MXFP8")),
-            (exp["sampled"], COL_SAMPLED, base["sampled"], exp["label"] == "Full NVFP4 + Tune"),
+            (exp["coding"], COL_CODING, base["coding"], exp["label"] in ("Tuned Lossless", "Tuned NVFP4")),
+            (exp["sampled"], COL_SAMPLED, base["sampled"], exp["label"] in ("Tuned Lossless", "Tuned NVFP4")),
             (exp["dec41k"], COL_DEC41K, base["dec41k"], exp["label"] == "Full MXFP8"),
         ]
         for j, (val, col, bval, show_delta) in enumerate(p1_series):
             by0 = y_start1 + j * (bar_h1 + bar_gap1)
             by1 = by0 + bar_h1
-            if val is None:
-                draw.text((p1_in_x0 + 6 * scale, by0 + 2 * scale), "— (not run in A/B sweep)", fill=TEXT_SUBTLE, font=f_na)
-                continue
             bx1 = p1_in_x0 + (val / p1_max) * (p1_in_x1 - p1_in_x0)
             draw_rounded_bar(draw, p1_in_x0, by0, bx1, by1, col, 4 * scale)
             pct = (val - bval) / bval * 100.0
@@ -426,8 +423,8 @@ def render(out_path: Path) -> None:
         total_h2 = 2 * bar_h2 + bar_gap2
         y_start2 = ry_mid - total_h2 / 2
         p2_series = [
-            (exp["c4"], COL_C4, base["c4"], exp["label"] in ("Tuned Lossless", "Full NVFP4 + Tune")),
-            (exp["c8"], COL_C8, base["c8"], exp["label"] in ("Tuned Lossless", "Full NVFP4 + Tune")),
+            (exp["c4"], COL_C4, base["c4"], exp["label"] == "Tuned NVFP4"),
+            (exp["c8"], COL_C8, base["c8"], exp["label"] == "Tuned NVFP4"),
         ]
         for j, (val, col, bval, show_delta) in enumerate(p2_series):
             by0 = y_start2 + j * (bar_h2 + bar_gap2)
@@ -441,7 +438,7 @@ def render(out_path: Path) -> None:
     # Footer
     draw.text(
         (margin_x, bottom_y + 14 * scale),
-        "Source: docs/inkling-2-mini-optimization-benchmarks.md · LOSSLESS = zero extra target quantization · QUANTIZED = target dense/head/coda quantized · % gain vs. Baseline",
+        "Source: docs/inkling-2-mini-optimization-benchmarks.md · Matched bench_inkling.py sweep · LOSSLESS = zero extra target quant · QUANTIZED = target dense/head/coda quant · % vs. Baseline",
         fill=TEXT_SUBTLE,
         font=f_footer,
     )

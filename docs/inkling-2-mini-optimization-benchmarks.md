@@ -212,10 +212,13 @@ Following the Phase 2 profile, we fixed `HummingNVFP4Experts.bmm` to pass actual
 | DFlash2 Draft NVFP4 `lm_head` (`200192×2304`) | `M=7` / `14` / `28` / `56` | `1061` / `1109` / `1135` / `1404 µs` | `1050` / `1063` / `1103` / `1189 µs` | **+1.0% / +4.4% / +2.9% / +18.1%** (`diff=0.0000`) |
 | DFlash2 Draft MXFP8 Backbone (6 shapes) | `M=8` / `32` / `64` | `217–253 GB/s` | `241–265 GB/s` | **+4.0% to +14.0%** |
 
-### Live End-to-End A/B Benchmarks (Single DGX Spark GB10)
+### Live End-to-End Matched Sweep (`bench_inkling.py`, Single DGX Spark GB10)
 
-| Configuration | Coding Median | 4-req Concurrency | 8-req Concurrency | 38K Prefill (`38,132` tok) |
-| --- | ---: | ---: | ---: | ---: |
-| `before_lossless` (untuned kernels) | `62.72 tok/s` (`3.54` len) | `116.77 tok/s` (`8.77 s`) | `215.53 tok/s` (`9.50 s`) | `2,947.0 tok/s` |
-| **`tuned_lossless` (`lossless` profile)** | **`63.14 tok/s` (+0.7%)** (`3.59` len) | **`126.63 tok/s` (+8.4% tok/s, +13.1% step speed)** | **`213.82 tok/s`** (`9.58 s`) | **`3,078.9 tok/s` (+4.5%)** |
-| `tuned_v1_triton_coda` (ablation: Triton coda) | `60.96 tok/s` | `124.54 tok/s` | `211.40 tok/s` | `2,933.6 tok/s` |
+All three GB10-tuned profiles in `serve.sh` (`lossless`, `mxfp8`, `nvfp4`) were run through the exact same frozen `bench_inkling.py` workload as Section 1:
+
+| Configuration | Coding (tok/s) | Mean Step (ms) | Acc % | TTFT (ms) | Sampled (tok/s) | 4-req (tok/s) | 8-req (tok/s) | PF 32K (tok/s) | Dec 41K (tok/s) | 41K Step | KV Capacity (tok) | Model Mem |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `baseline_humming_dflash2` (ref) | 55.77 | 59.0 | 34.3% | 217.5 | 50.91 | 107.91 | 178.35 | 2,850.5 | 47.03 | 64.3 ms | 1,450,299 | — |
+| **`tuned_lossless` (`lossless` profile)** | **63.35** (+13.6%) | **54.2** | 34.8% | 204.0 | **59.90** (+17.7%) | 115.97 | 177.44 | **3,179.0** (+11.5%) | 46.49 | 60.1 ms | 1,444,500 | 20.70 GiB |
+| **`tuned_mxfp8` (`mxfp8` profile)** | 72.88 (+30.7%) | 47.2 | 34.9% | 185.9 | 63.58 (+24.9%) | 121.18 | 182.82 | 3,099.3 (+8.7%) | 56.12 | 53.5 ms | 1,461,558 | 19.92 GiB |
+| **`tuned_nvfp4` (`nvfp4` profile)** | **74.09** (+32.8%) | **42.0** | 30.2% | **160.9** | **73.67** (+44.7%) | **139.40** (+29.2%) | **228.79** (+28.3%) | **3,295.0** (+15.6%) | **57.47** | **46.8 ms** | **1,515,462** | **17.58 GiB** |

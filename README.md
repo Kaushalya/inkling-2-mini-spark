@@ -61,9 +61,9 @@ Controlled single-DGX-Spark measurements (GB10, SM 12.1, 119 GiB unified memory,
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `dspark` (bundled) | ~36.1 | — | — | 74.7 | — | — | — | Stock bundled DSpark speculator on pinned image (no mods); pair with `nvfp4`/`mxfp8` via `--speculator dspark` |
 | `dflash2` (baseline) | 55.8 | 59.0 ms | 50.9 | 107.9 | 178.4 | 2,851 | 47.0 | Unoptimized pinned DFlash2 |
-| `lossless` | 63.1 | — | — | 126.6 | **213.8** | 3,079* | — | **Zero extra target quantization** + GB10-tuned Humming W4A4/MXFP8 MoE & DFlash2 kernels (*38K prefill; untuned `exp2`: 59.0 coding / 54.2 sampled / 51.4 @ 41K) |
-| `mxfp8` | **73.4** | 48.9 ms | 68.4 | 126.1 | 191.1 | 3,085 | **60.1** | Best greedy coding & 41K long-context decode |
-| `nvfp4` | 72.0 | **43.2 ms** | **76.0** | **140.3** | **207.9** | **3,137** | 58.4 | Fastest step latency, sampled, & 4/8-req concurrency; lowest weight footprint (17.99 GiB) |
+| `lossless` | 63.4 | 54.2 ms | 59.9 | 116.0 | 177.4 | 3,179 | 46.5 | **Zero extra target quantization** + GB10-tuned Humming W4A4/MXFP8 MoE & DFlash2 kernels |
+| `mxfp8` | 72.9 | 47.2 ms | 63.6 | 121.2 | 182.8 | 3,099 | 56.1 | 8-bit target dense/head/coda + GB10-tuned Humming kernels (untuned `exp6`: 73.4 coding, 60.1 @ 41K) |
+| `nvfp4` | **74.1** | **42.0 ms** | **73.7** | **139.4** | **228.8** | **3,295** | **57.5** | Fastest overall across coding, sampled, 4/8-req concurrency, & 32K prefill; lowest weight footprint (17.58 GiB, 1.515M KV tok) |
 
 See the full benchmark sweep, kernel profile, and quality verification results in:
 - [docs/inkling-2-mini-optimization-benchmarks.md](docs/inkling-2-mini-optimization-benchmarks.md)
