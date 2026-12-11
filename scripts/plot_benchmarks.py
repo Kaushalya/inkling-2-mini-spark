@@ -14,6 +14,7 @@ EXPERIMENTS = [
         "label": "Baseline",
         "sublabel": "dflash2 profile",
         "packaged": True,
+        "lossless": True,
         "coding": 55.77,
         "sampled": 50.91,
         "dec41k": 47.03,
@@ -24,6 +25,7 @@ EXPERIMENTS = [
         "label": "DFlash2 Quant",
         "sublabel": "lossless profile (exp2)",
         "packaged": True,
+        "lossless": True,
         "coding": 59.04,
         "sampled": 54.22,
         "dec41k": 51.36,
@@ -34,6 +36,7 @@ EXPERIMENTS = [
         "label": "Target Dense MXFP8",
         "sublabel": "exp5 (BF16 lm_head)",
         "packaged": False,
+        "lossless": False,
         "coding": 70.88,
         "sampled": 60.42,
         "dec41k": 49.08,
@@ -44,6 +47,7 @@ EXPERIMENTS = [
         "label": "Full MXFP8",
         "sublabel": "mxfp8 profile (exp6)",
         "packaged": True,
+        "lossless": False,
         "coding": 73.40,
         "sampled": 68.41,
         "dec41k": 60.11,
@@ -54,6 +58,7 @@ EXPERIMENTS = [
         "label": "MXFP8 + NVFP4 Coda",
         "sublabel": "exp15 (hybrid MoE)",
         "packaged": False,
+        "lossless": False,
         "coding": 73.23,
         "sampled": 63.36,
         "dec41k": 57.69,
@@ -64,6 +69,7 @@ EXPERIMENTS = [
         "label": "Full NVFP4 + Tune",
         "sublabel": "nvfp4 profile (exp14)",
         "packaged": True,
+        "lossless": False,
         "coding": 71.96,
         "sampled": 75.97,
         "dec41k": 58.36,
@@ -80,7 +86,19 @@ GRID = (226, 232, 240)
 TEXT_DARK = (15, 23, 42)
 TEXT_MUTED = (71, 85, 105)
 TEXT_SUBTLE = (100, 116, 139)
-HIGHLIGHT_ROW = (239, 246, 255)
+
+# Lossless vs. Quantized badge & card accents
+LOSSLESS_BG = (236, 253, 245)       # Emerald 50
+LOSSLESS_BORDER = (110, 231, 183)   # Emerald 300
+LOSSLESS_TEXT = (6, 95, 70)         # Emerald 800
+LOSSLESS_ACCENT = (16, 185, 129)    # Emerald 500
+
+QUANT_BG = (245, 243, 255)          # Violet 50
+QUANT_BORDER = (196, 181, 253)      # Violet 300
+QUANT_TEXT = (91, 33, 182)          # Violet 800
+QUANT_ACCENT = (124, 58, 237)       # Violet 600
+
+DIVIDER_COLOR = (148, 163, 184)     # Slate 400
 
 COL_CODING = (37, 99, 235)     # Blue 600
 COL_SAMPLED = (16, 185, 129)   # Emerald 500
@@ -126,9 +144,54 @@ def draw_rounded_bar(
         draw.rectangle([x0, y0, x0 + r, y1], fill=color)
 
 
+def draw_dashed_hline(
+    draw: ImageDraw.ImageDraw,
+    x0: float,
+    x1: float,
+    y: float,
+    color: tuple[int, int, int],
+    width: int,
+    dash: int,
+    gap: int,
+) -> None:
+    x = x0
+    while x < x1:
+        draw.line([(x, y), (min(x + dash, x1), y)], fill=color, width=width)
+        x += dash + gap
+
+
+def draw_pill(
+    draw: ImageDraw.ImageDraw,
+    x: float,
+    y: float,
+    text: str,
+    bg: tuple[int, int, int],
+    border: tuple[int, int, int],
+    fg: tuple[int, int, int],
+    font: ImageFont.FreeTypeFont,
+    scale: int,
+) -> float:
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    pad_x = 7 * scale
+    pad_y = 3 * scale
+    w = tw + 2 * pad_x
+    h = th + 2 * pad_y
+    draw.rounded_rectangle(
+        [x, y, x + w, y + h],
+        radius=h // 2,
+        fill=bg,
+        outline=border,
+        width=1 * scale,
+    )
+    draw.text((x + pad_x, y + pad_y - 1 * scale), text, fill=fg, font=font)
+    return w
+
+
 def render(out_path: Path) -> None:
     scale = 2
-    W, H = 1440 * scale, 720 * scale
+    W, H = 1480 * scale, 760 * scale
     img = Image.new("RGB", (W, H), BG)
     draw = ImageDraw.Draw(img)
 
@@ -137,6 +200,7 @@ def render(out_path: Path) -> None:
     f_panel = load_font(True, 16 * scale)
     f_label = load_font(True, 14 * scale)
     f_sublabel = load_font(False, 11 * scale)
+    f_badge = load_font(True, 9 * scale)
     f_val = load_font(True, 12 * scale)
     f_tick = load_font(False, 12 * scale)
     f_legend = load_font(False, 13 * scale)
@@ -159,9 +223,9 @@ def render(out_path: Path) -> None:
 
     # Two side-by-side panels
     top_y = 94 * scale
-    bottom_y = 668 * scale
+    bottom_y = 706 * scale
     gap = 24 * scale
-    left_label_w = 192 * scale
+    left_label_w = 216 * scale
     avail_w = W - 2 * margin_x - left_label_w - gap
     left_panel_w = int(avail_w * 0.54)
     right_panel_w = avail_w - left_panel_w
@@ -170,6 +234,31 @@ def render(out_path: Path) -> None:
     p1_x1 = p1_x0 + left_panel_w
     p2_x0 = p1_x1 + gap
     p2_x1 = p2_x0 + right_panel_w
+
+    # Left column badge legend above Y-axis labels
+    draw.text((margin_x + 4 * scale, top_y + 14 * scale), "Target Precision", fill=TEXT_DARK, font=f_panel)
+    w_l = draw_pill(
+        draw,
+        margin_x + 4 * scale,
+        top_y + 39 * scale,
+        "LOSSLESS",
+        LOSSLESS_BG,
+        LOSSLESS_BORDER,
+        LOSSLESS_TEXT,
+        f_badge,
+        scale,
+    )
+    draw_pill(
+        draw,
+        margin_x + 4 * scale + w_l + 8 * scale,
+        top_y + 39 * scale,
+        "QUANTIZED",
+        QUANT_BG,
+        QUANT_BORDER,
+        QUANT_TEXT,
+        f_badge,
+        scale,
+    )
 
     for x0, x1, title in [
         (p1_x0, p1_x1, "Single-Request Decode (tok/s)"),
@@ -212,12 +301,12 @@ def render(out_path: Path) -> None:
     )
 
     # Plot areas inside panels
-    plot_top = top_y + 68 * scale
+    plot_top = top_y + 72 * scale
     plot_bottom = bottom_y - 34 * scale
     p1_in_x0 = p1_x0 + 18 * scale
-    p1_in_x1 = p1_x1 - 74 * scale
+    p1_in_x1 = p1_x1 - 76 * scale
     p2_in_x0 = p2_x0 + 18 * scale
-    p2_in_x1 = p2_x1 - 74 * scale
+    p2_in_x1 = p2_x1 - 76 * scale
 
     p1_max = 85.0
     p2_max = 230.0
@@ -231,39 +320,70 @@ def render(out_path: Path) -> None:
             bbox = draw.textbbox((0, 0), txt, font=f_tick)
             tw = bbox[2] - bbox[0]
             draw.text((gx - tw / 2, plot_bottom + 8 * scale), txt, fill=TEXT_SUBTLE, font=f_tick)
-        # Baseline axis line
         draw.line([(in_x0, plot_top), (in_x0, plot_bottom)], fill=(148, 163, 184), width=1 * scale)
 
     draw_grid(p1_in_x0, p1_in_x1, p1_max, [0, 20, 40, 60, 80])
     draw_grid(p2_in_x0, p2_in_x1, p2_max, [0, 50, 100, 150, 200])
 
-    # Rows
+    # Rows (add a small extra gap between lossless group [0..1] and quantized group [2..5])
     n_rows = len(EXPERIMENTS)
-    row_h = (plot_bottom - plot_top) / n_rows
+    group_gap = 18 * scale
+    row_h = (plot_bottom - plot_top - group_gap) / n_rows
     base = EXPERIMENTS[0]
 
     for idx, exp in enumerate(EXPERIMENTS):
-        ry0 = plot_top + idx * row_h
+        extra = group_gap if idx >= 2 else 0
+        ry0 = plot_top + idx * row_h + extra
         ry1 = ry0 + row_h
         ry_mid = (ry0 + ry1) / 2
+        is_lossless = exp["lossless"]
 
-        # Subtle row highlight for the top two packaged profiles (mxfp8 & nvfp4)
-        if exp["label"] in ("Full MXFP8", "Full NVFP4 + Tune"):
-            draw.rounded_rectangle(
-                [margin_x - 4 * scale, ry0 + 4 * scale, p1_x0 - 10 * scale, ry1 - 4 * scale],
-                radius=8 * scale,
-                fill=HIGHLIGHT_ROW,
-            )
-
-        # Row separator
-        if idx > 0:
+        # Dashed group divider between lossless (idx 0-1) and quantized (idx 2-5)
+        if idx == 2:
+            div_y = ry0 - group_gap / 2
+            draw_dashed_hline(draw, margin_x, p1_x0 - 12 * scale, div_y, DIVIDER_COLOR, 1 * scale, 6 * scale, 5 * scale)
+            draw_dashed_hline(draw, p1_x0 + 10 * scale, p1_x1 - 10 * scale, div_y, DIVIDER_COLOR, 1 * scale, 6 * scale, 5 * scale)
+            draw_dashed_hline(draw, p2_x0 + 10 * scale, p2_x1 - 10 * scale, div_y, DIVIDER_COLOR, 1 * scale, 6 * scale, 5 * scale)
+        elif idx > 0:
             draw.line([(p1_x0 + 10 * scale, ry0), (p1_x1 - 10 * scale, ry0)], fill=(238, 242, 246), width=1 * scale)
             draw.line([(p2_x0 + 10 * scale, ry0), (p2_x1 - 10 * scale, ry0)], fill=(238, 242, 246), width=1 * scale)
 
-        # Left Y-axis labels
+        # Left label card with color-coded accent bar (green = lossless, violet = quantized)
+        card_x0 = margin_x
+        card_x1 = p1_x0 - 12 * scale
+        card_y0 = ry0 + 4 * scale
+        card_y1 = ry1 - 4 * scale
+        if exp["packaged"]:
+            card_bg = LOSSLESS_BG if is_lossless else QUANT_BG
+            card_border = LOSSLESS_BORDER if is_lossless else QUANT_BORDER
+        else:
+            card_bg = (248, 250, 252)
+            card_border = (226, 232, 240)
+        accent_col = LOSSLESS_ACCENT if is_lossless else QUANT_ACCENT
+
+        draw.rounded_rectangle(
+            [card_x0, card_y0, card_x1, card_y1],
+            radius=8 * scale,
+            fill=card_bg,
+            outline=card_border,
+            width=1 * scale,
+        )
+        # Left vertical accent stripe
+        draw.rounded_rectangle(
+            [card_x0, card_y0, card_x0 + 5 * scale, card_y1],
+            radius=3 * scale,
+            fill=accent_col,
+        )
+
+        # Left Y-axis text + badge
+        tx = card_x0 + 13 * scale
         lbl_color = TEXT_DARK if exp["packaged"] else TEXT_MUTED
-        draw.text((margin_x + 4 * scale, ry_mid - 16 * scale), exp["label"], fill=lbl_color, font=f_label)
-        draw.text((margin_x + 4 * scale, ry_mid + 3 * scale), exp["sublabel"], fill=TEXT_SUBTLE, font=f_sublabel)
+        draw.text((tx, ry_mid - 28 * scale), exp["label"], fill=lbl_color, font=f_label)
+        draw.text((tx, ry_mid - 10 * scale), exp["sublabel"], fill=TEXT_SUBTLE, font=f_sublabel)
+        if is_lossless:
+            draw_pill(draw, tx, ry_mid + 8 * scale, "LOSSLESS", LOSSLESS_BG, LOSSLESS_BORDER, LOSSLESS_TEXT, f_badge, scale)
+        else:
+            draw_pill(draw, tx, ry_mid + 8 * scale, "QUANTIZED", QUANT_BG, QUANT_BORDER, QUANT_TEXT, f_badge, scale)
 
         # Panel 1: 3 bars (coding, sampled, dec41k)
         bar_h1 = 18 * scale
@@ -305,7 +425,7 @@ def render(out_path: Path) -> None:
     # Footer
     draw.text(
         (margin_x, bottom_y + 14 * scale),
-        "Source: docs/inkling-2-mini-optimization-benchmarks.md · Percentages show peak gain vs. Baseline (dflash2) · Regenerate via scripts/plot_benchmarks.py",
+        "Source: docs/inkling-2-mini-optimization-benchmarks.md · LOSSLESS = target weights/lm_head untouched · QUANTIZED = target dense/head/coda quantized · Percentages vs. Baseline",
         fill=TEXT_SUBTLE,
         font=f_footer,
     )
