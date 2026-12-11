@@ -196,3 +196,26 @@ With `exp14` streaming 4-bit weights across all 48 MoE visits, dense projections
 1. **Higher speculative acceptance** (e.g., a DFlash2 draft model tuned for quantized targets or tree/multi-branch verification),
 2. **SM121 Triton attention & native FP8 KV kernel optimization** (`attention_sm90.py` / `_load_fp8_kv`) for ultra-long contexts (`>100K` tokens) where KV reads overtake weight streaming, or
 3. **On-disk caching of repacked Humming weights** to reduce cold startup time (~110 s model load).
+
+---
+
+## 8. GB10 Humming Kernel Tuning A/B Sweep (Zero Extra Target Quantization)
+
+Following the Phase 2 profile, we fixed `HummingNVFP4Experts.bmm` to pass actual routed rows (`valid_rows = x.shape[0] * self.topk`) into `_block_m` and `humming_forward(..., valid_shape_m=...)` and tuned cold-DRAM CUDA-graph schedules on GB10 across NVFP4 W4A4 MoE (`INKLING2_OPT_W4A4_TUNE=1`), MXFP8 coda MoE (`INKLING2_OPT_MXFP8_MOE_TUNE=1`), DFlash2 NVFP4 `lm_head`, and DFlash2 MXFP8 backbone projections.
+
+### Cold-DRAM CUDA-Graph Microbenchmarks (GB10)
+
+| Kernel Group | Batch / Shape | Default | Tuned | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| Target NVFP4 W4A4 MoE (`w13 + w2`) | `T=8` / `32` / `64` / `512` / `2048` | `788` / `1625` / `2019` / `2615` / `3748 µs` | `771` / `1506` / `1727` / `2329` / `3448 µs` | **+2.1% / +7.9% / +16.9% / +12.3% / +8.7%** (`diff=0.0000`) |
+| Target MXFP8 Coda W8A16 MoE (`w13 + w2`) | `T=8` / `32` / `64` / `512` / `2048` | `1549` / `2966` / `3816` / `4711` / `6348 µs` | `1415` / `2838` / `3266` / `4216` / `5887 µs` | **+9.5% / +4.5% / +16.9% / +11.8% / +7.8%** |
+| DFlash2 Draft NVFP4 `lm_head` (`200192×2304`) | `M=7` / `14` / `28` / `56` | `1061` / `1109` / `1135` / `1404 µs` | `1050` / `1063` / `1103` / `1189 µs` | **+1.0% / +4.4% / +2.9% / +18.1%** (`diff=0.0000`) |
+| DFlash2 Draft MXFP8 Backbone (6 shapes) | `M=8` / `32` / `64` | `217–253 GB/s` | `241–265 GB/s` | **+4.0% to +14.0%** |
+
+### Live End-to-End A/B Benchmarks (Single DGX Spark GB10)
+
+| Configuration | Coding Median | 4-req Concurrency | 8-req Concurrency | 38K Prefill (`38,132` tok) |
+| --- | ---: | ---: | ---: | ---: |
+| `before_lossless` (untuned kernels) | `62.72 tok/s` (`3.54` len) | `116.77 tok/s` (`8.77 s`) | `215.53 tok/s` (`9.50 s`) | `2,947.0 tok/s` |
+| **`tuned_lossless` (`lossless` profile)** | **`63.14 tok/s` (+0.7%)** (`3.59` len) | **`126.63 tok/s` (+8.4% tok/s, +13.1% step speed)** | **`213.82 tok/s`** (`9.58 s`) | **`3,078.9 tok/s` (+4.5%)** |
+| `tuned_v1_triton_coda` (ablation: Triton coda) | `60.96 tok/s` | `124.54 tok/s` | `211.40 tok/s` | `2,933.6 tok/s` |

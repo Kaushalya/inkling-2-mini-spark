@@ -61,7 +61,7 @@ Controlled single-DGX-Spark measurements (GB10, SM 12.1, 119 GiB unified memory,
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `dspark` (bundled) | ~36.1 | — | — | 74.7 | — | — | — | Stock bundled DSpark speculator on pinned image (no mods); pair with `nvfp4`/`mxfp8` via `--speculator dspark` |
 | `dflash2` (baseline) | 55.8 | 59.0 ms | 50.9 | 107.9 | 178.4 | 2,851 | 47.0 | Unoptimized pinned DFlash2 |
-| `lossless` | 59.0 | 56.1 ms | 54.2 | 114.7 | 178.2 | 2,869 | 51.4 | **100% target-lossless** (4/4 exact greedy match) |
+| `lossless` | 63.1 | — | — | 126.6 | **213.8** | 3,079* | — | **Zero extra target quantization** + GB10-tuned Humming W4A4/MXFP8 MoE & DFlash2 kernels (*38K prefill; untuned `exp2`: 59.0 coding / 54.2 sampled / 51.4 @ 41K) |
 | `mxfp8` | **73.4** | 48.9 ms | 68.4 | 126.1 | 191.1 | 3,085 | **60.1** | Best greedy coding & 41K long-context decode |
 | `nvfp4` | 72.0 | **43.2 ms** | **76.0** | **140.3** | **207.9** | **3,137** | 58.4 | Fastest step latency, sampled, & 4/8-req concurrency; lowest weight footprint (17.99 GiB) |
 
