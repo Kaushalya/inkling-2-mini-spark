@@ -66,13 +66,29 @@ assert_contains "$out" "prefill_cudagraph_capture_token_sizes" "mxfp8 sparse pre
 
 # 3. lossless profile
 out="$("$SERVE" lossless --dry-run)"
-assert_contains "$out" "INKLING2_OPT_MOE=mxfp8_only" "lossless moe"
-assert_contains "$out" "INKLING2_OPT_W4A4_TUNE=1" "lossless w4a4 tune"
-assert_contains "$out" "INKLING2_OPT_MXFP8_MOE_TUNE=1" "lossless mxfp8 moe tune"
+assert_not_contains "$out" "INKLING2_OPT_MOE=mxfp8_only" "lossless moe"
+assert_not_contains "$out" "INKLING2_OPT_W4A4_TUNE=1" "lossless w4a4 tune"
+assert_not_contains "$out" "INKLING2_OPT_MXFP8_MOE_TUNE=1" "lossless mxfp8 moe tune"
 assert_contains "$out" "INKLING2_OPT_DFLASH_LMHEAD=nvfp4" "lossless draft head"
 assert_contains "$out" "INKLING2_OPT_DFLASH_BACKBONE=mxfp8" "lossless draft backbone"
 assert_not_contains "$out" "INKLING2_OPT_TARGET_DENSE" "lossless no target dense opt"
 assert_not_contains "$out" "prefill_cudagraph_capture_token_sizes" "lossless no sparse prefill CG"
+
+out="$("$SERVE" tuned --dry-run)"
+assert_contains "$out" "INKLING2_OPT_MOE=mxfp8_only" "tuned coda"
+assert_contains "$out" "INKLING2_OPT_W4A4_TUNE=1" "tuned routing"
+assert_contains "$out" "INKLING2_OPT_MXFP8_MOE_TUNE=1" "tuned coda schedule"
+assert_not_contains "$out" "INKLING2_OPT_TARGET_DENSE" "no target dense quantization"
+out="$("$SERVE" --draft-tokens 5 --cache-dir /tmp/inkling-cache --dry-run)"
+assert_contains "$out" 'num_speculative_tokens\":5' "shorter proposals"
+assert_contains "$out" 'TRITON_CACHE_DIR=/opt/inkling-cache/triton' "kernel cache"
+assert_fails "missing cache path" "$SERVE" --dry-run --cache-dir
+assert_fails "cache path consumes option" "$SERVE" --dry-run --cache-dir --dry-run
+assert_fails "cache path with colon" "$SERVE" --cache-dir /tmp/cache:ro --dry-run
+assert_fails "no proposals" "$SERVE" --draft-tokens 0 --dry-run
+assert_fails "too many proposals" "$SERVE" --draft-tokens 8 --dry-run
+assert_fails "dspark with variable length" "$SERVE" dspark --draft-tokens 3 --dry-run
+assert_fails "tuned dspark" "$SERVE" tuned --speculator dspark --dry-run
 
 # 4. dflash2 baseline profile
 out="$("$SERVE" dflash2 --dry-run)"

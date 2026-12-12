@@ -12,7 +12,8 @@ DRAFT_MODEL="incoai/Inkling-2-Mini-DFlash2"
 DRAFT_REVISION="4f9088ea66c21f2b99ed657d1941c306b03e84d2"
 
 SPARSE_PREFILL_COMPILATION_CONFIG='{"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256,384,512]}'
-DFLASH2_SPECULATIVE_CONFIG="{\"method\":\"dflash\",\"model\":\"${DRAFT_MODEL}\",\"revision\":\"${DRAFT_REVISION}\",\"num_speculative_tokens\":7,\"draft_sample_method\":\"probabilistic\"}"
+DRAFT_TOKENS=7
+CACHE_DIR=""
 DSPARK_SPECULATIVE_CONFIG='{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
 
 PROFILE="nvfp4"
@@ -51,9 +52,9 @@ Profiles (default: nvfp4):
              (lowest step latency, highest sampled/4-req/8-req throughput)
   mxfp8      Full Humming MXFP8 target dense/head/coda + MXFP8 DFlash2 backbone +
              NVFP4 DFlash2 lm_head + sparse prefill CG
-             (highest greedy coding & 41K long-context throughput)
-  lossless   100% target-lossless: quantizes only DFlash2 lm_head (NVFP4) and
-             DFlash2 backbone (MXFP8); target model & target lm_head untouched
+             (similar greedy coding throughput to nvfp4 in the five-run sweep)
+  tuned      Tuned W4A4/MXFP8 MoE and quantized draft (no extra target weight quantization)
+  lossless   Draft-only NVFP4 head + MXFP8 backbone, stock target execution
   dflash2    Baseline unoptimized DFlash2 on pinned vLLM image (adapter mod only)
   dspark     Baseline bundled DSpark speculator on pinned vLLM image (no mods)
 
@@ -61,6 +62,8 @@ Options:
   --speculator <dflash2|dspark>  Speculative decoding method (default: dflash2,
                                  or dspark for the dspark profile; combine with
                                  nvfp4/mxfp8 to run target optimizations with DSpark)
+  --draft-tokens <1-7>           DFlash2 proposals per step (default: 7)
+  --cache-dir <dir>              Persist vLLM, Triton and CUDA compilation caches
   --build                        Build the pre-patched image ($BUILT_IMAGE_DEFAULT)
                                  from Dockerfile and run it
   --image <ref>                  Use a specific Docker image (skips runtime patching
@@ -94,7 +97,7 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        nvfp4|mxfp8|lossless|dflash2|dspark)
+        nvfp4|mxfp8|tuned|lossless|dflash2|dspark)
             if [[ "$PROFILE_SET" == "true" ]]; then
                 echo "Error: Profile specified more than once ('$PROFILE' and '$1')." >&2
                 exit 1
@@ -102,6 +105,19 @@ while [[ $# -gt 0 ]]; do
             PROFILE="$1"
             PROFILE_SET="true"
             shift
+            ;;
+        --draft-tokens)
+            [[ $# -ge 2 && "${2:-}" =~ ^[1-7]$ ]] || { echo "Expected --draft-tokens 1-7" >&2; exit 1; }
+            DRAFT_TOKENS="$2"
+            shift 2
+            ;;
+        --cache-dir)
+            [[ -n "${2:-}" && "$2" != -* && "$2" != *:* ]] || {
+                echo "Expected --cache-dir <directory> (no colon in bind mount paths)" >&2
+                exit 1
+            }
+            CACHE_DIR="$(realpath -m -- "$2")"
+            shift 2
             ;;
         --speculator)
             [[ $# -ge 2 ]] || { echo "Error: --speculator requires an argument." >&2; exit 1; }
@@ -321,6 +337,11 @@ if [[ "$PROFILE" == "lossless" && "$SPECULATOR" == "dspark" ]]; then
     exit 1
 fi
 
+if [[ "$SPECULATOR" == "dspark" && ( "$PROFILE" == "tuned" || "$DRAFT_TOKENS" != 7 ) ]]; then
+    echo "The tuned profile and variable draft lengths require DFlash2." >&2
+    exit 1
+fi
+
 # Configure profile environment variables and vLLM arguments
 PROFILE_ENV_ARGS=()
 USE_DFLASH2_MOD="false"
@@ -329,7 +350,7 @@ USE_SPARSE_PREFILL_CG="false"
 
 if [[ "$SPECULATOR" == "dflash2" ]]; then
     USE_DFLASH2_MOD="true"
-    SPECULATIVE_CONFIG="$DFLASH2_SPECULATIVE_CONFIG"
+    SPECULATIVE_CONFIG="{\"method\":\"dflash\",\"model\":\"${DRAFT_MODEL}\",\"revision\":\"${DRAFT_REVISION}\",\"num_speculative_tokens\":${DRAFT_TOKENS},\"draft_sample_method\":\"probabilistic\"}"
 else
     SPECULATIVE_CONFIG="$DSPARK_SPECULATIVE_CONFIG"
 fi
@@ -365,11 +386,15 @@ case "$PROFILE" in
         fi
         USE_SPARSE_PREFILL_CG="true"
         ;;
-    lossless)
+    tuned|lossless)
+        if [[ "$PROFILE" == "tuned" ]]; then
+            PROFILE_ENV_ARGS+=(
+                -e "INKLING2_OPT_MOE=mxfp8_only"
+                -e "INKLING2_OPT_W4A4_TUNE=1"
+                -e "INKLING2_OPT_MXFP8_MOE_TUNE=1"
+            )
+        fi
         PROFILE_ENV_ARGS+=(
-            -e "INKLING2_OPT_MOE=mxfp8_only"
-            -e "INKLING2_OPT_W4A4_TUNE=1"
-            -e "INKLING2_OPT_MXFP8_MOE_TUNE=1"
             -e "INKLING2_OPT_DFLASH_LMHEAD=nvfp4"
             -e "INKLING2_OPT_DFLASH_BACKBONE=mxfp8"
         )
@@ -446,6 +471,20 @@ DOCKER_CMD+=(
     -e "TP_SOCKET_IFNAME=lo"
     -e "NCCL_IGNORE_CPU_AFFINITY=1"
 )
+
+if [[ -n "$CACHE_DIR" ]]; then
+    if [[ "$DRY_RUN" != "true" ]]; then
+        mkdir -p -- "$CACHE_DIR"
+    fi
+    DOCKER_CMD+=(
+        -v "$CACHE_DIR:/opt/inkling-cache"
+        -e VLLM_CACHE_ROOT=/opt/inkling-cache/vllm
+        -e TRITON_CACHE_DIR=/opt/inkling-cache/triton
+        -e HUMMING_CACHE_DIR=/opt/inkling-cache/humming
+        -e CUDA_CACHE_PATH=/opt/inkling-cache/cuda
+        -e TORCHINDUCTOR_CACHE_DIR=/opt/inkling-cache/inductor
+    )
+fi
 
 if [[ -n "${HF_TOKEN:-}" ]]; then
     DOCKER_CMD+=(-e HF_TOKEN)

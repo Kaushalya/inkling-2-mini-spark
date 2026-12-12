@@ -7,6 +7,7 @@
 # Run with any optimization profile via ./serve.sh:
 #   ./serve.sh nvfp4 --image inkling-2-mini-spark:latest
 #   ./serve.sh mxfp8 --image inkling-2-mini-spark:latest
+#   ./serve.sh tuned --image inkling-2-mini-spark:latest
 #   ./serve.sh lossless --image inkling-2-mini-spark:latest
 #   ./serve.sh dflash2 --image inkling-2-mini-spark:latest
 #   ./serve.sh dspark --image inkling-2-mini-spark:latest

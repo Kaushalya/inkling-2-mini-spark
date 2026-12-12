@@ -95,7 +95,7 @@ class Inkling2MoE:
         tiles: torch.Tensor,
         plan: ExpertPlan,
     ) -> torch.Tensor:
-        ids = tiles
+        ids = FakeTensor(1000 + len(forward_calls))
         rows = plan
         sorted_ids, expert_ids, count = moe_align_block_size(
             ids,
@@ -247,41 +247,30 @@ class FakeTensor:
     def __add__(self, other):
         return FakeTensor(self._ptr, self.shape, self.val + other.val)
 
+moe_humming_ns.update(FakeTensor=FakeTensor, forward_calls=forward_calls)
 exp = moe_humming_ns["HummingNVFP4Experts"]()
 exp.num_experts = 128
 exp._block_m = lambda name, rows: 16
 
-for k in (
-    "INKLING2_OPT_MOE",
-    "INKLING2_OPT_W4A4_TUNE",
-    "INKLING2_OPT_MXFP8_MOE_TUNE",
-    "INKLING2_OPT_DFLASH_LMHEAD",
-    "INKLING2_OPT_DFLASH_BACKBONE",
-    "INKLING2_OPT_TARGET_DENSE",
-):
-    os.environ.pop(k, None)
+# With no tuning, use the original padded count for each projection.
+exp.bmm((), "w13", object(), 512)
+exp.bmm((), "w2", object(), 512)
+assert len(align_calls) == 2 and forward_calls == [512, 512]
 
-# Without INKLING2_OPT_* env vars, alignment cache is disabled.
-ids_t = FakeTensor(1001)
-exp.bmm((), "w13", ids_t, 8, valid_rows=64)
-exp.bmm((), "w2", ids_t, 8, valid_rows=64)
-assert len(align_calls) == 2, f"Expected 2 align calls without opt env, got {len(align_calls)}"
-assert forward_calls == [64, 64], f"Expected valid_rows=64 forwarded, got {forward_calls}"
-assert getattr(exp, "_last_align", None) is None
-
-# With INKLING2_OPT_MOE set, w2 hits cache and clears _last_align.
+# Fresh ids allocations, same routing. Each forward owns its alignment.
 align_calls.clear()
 forward_calls.clear()
-exp2 = moe_humming_ns["HummingNVFP4Experts"]()
-exp2.num_experts = 128
-exp2._block_m = lambda name, rows: 16
-os.environ["INKLING2_OPT_MOE"] = "coda_nvfp4"
-exp2.bmm((), "w13", ids_t, 8, valid_rows=128)
-assert exp2._last_align is not None
-exp2.bmm((), "w2", ids_t, 8, valid_rows=128)
-assert len(align_calls) == 1, f"Expected 1 align call with cache, got {len(align_calls)}"
-assert forward_calls == [128, 128], f"Expected valid_rows=128 forwarded, got {forward_calls}"
-assert exp2._last_align is None, "_last_align should be cleared after w2"
+for _ in range(2):
+    shared = {}
+    for name in ("w13", "w2"):
+        exp.bmm((), name, object(), 512, valid_rows=64, alignments=shared)
+assert len(align_calls) == 2
+assert forward_calls == [64] * 4
+exp._block_m = lambda name, rows: 16 if name == "w13" else 32
+shared = {}
+for name in ("w13", "w2"):
+    exp.bmm((), name, object(), 2048, valid_rows=1024, alignments=shared)
+assert len(align_calls) == 4
 
 # 2. Verify attention.py preserves add_linear_lora on both fused and split paths.
 lora_calls = []
@@ -358,6 +347,12 @@ dflash_untied = types.SimpleNamespace(
 opt_mod.quantize_dflash_model_inplace(dflash_untied, untied_head)
 assert hasattr(untied_head, "_humming_target_lmhead_op")
 assert untied_head.weight.shape == (0,), "Expected untied target lm_head weight to be freed"
+
+# An unquantized shared draft head must survive target-only quantization.
+head = types.SimpleNamespace(weight=FakeTensor(400, (16, 16)), bias=None)
+dflash_untied.lm_head = head
+opt_mod.quantize_dflash_model_inplace(dflash_untied, head)
+assert dflash_untied.lm_head.weight.shape == (16, 16)
 
 # Tied target lm_head weight must NOT be freed
 shared_w = FakeTensor(300, (16, 16))

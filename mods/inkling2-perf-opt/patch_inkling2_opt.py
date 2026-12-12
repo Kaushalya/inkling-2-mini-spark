@@ -34,6 +34,7 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
             _opt_moe in ("w4a16", "w4a16_sk", "w4a16_coda_nvfp4")
             or (_opt_moe in ("mxfp8_only", "coda_nvfp4") and not self.nvfp4)
         )
+        self.tune_w4a4 = os.environ.get("INKLING2_OPT_W4A4_TUNE", "").strip() == "1"
         self.humming_stream_k = _opt_moe == "w4a16_sk" and self.nvfp4
         self.humming_nvfp4 = _is_humming and self.nvfp4 and not self.use_humming_a16
 """,
@@ -119,11 +120,12 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
                 "        plan,\n"
                 "        projection: int,\n"
                 "        valid_rows: int | None = None,\n"
+                "        alignments: dict | None = None,\n"
                 "    ):\n"
                 "        if self.humming_nvfp4:\n"
                 "            assert isinstance(self.humming, HummingNVFP4Experts)\n"
                 "            return self.humming.bmm(\n"
-                "                quantized, name, tiles, plan, valid_rows=valid_rows\n"
+                "                quantized, name, tiles, plan, valid_rows=valid_rows, alignments=alignments\n"
                 "            )\n"
             ),
         ),
@@ -148,8 +150,9 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
             (
                 "        if (self.sm100 or self.sm120) and not self.use_humming_a16:\n"
                 "            src2dst, gammas, rows, tiles = routing\n"
-                "            valid_rows = x.shape[0] * self.topk\n"
-                '            gate_up = self._gemm(quantized, "w13", tiles, plan, 0, valid_rows=valid_rows)\n'
+                "            valid_rows = x.shape[0] * self.topk if self.tune_w4a4 else None\n"
+                "            alignments = {} if self.tune_w4a4 else None\n"
+                '            gate_up = self._gemm(quantized, "w13", tiles, plan, 0, valid_rows=valid_rows, alignments=alignments)\n'
                 "            m = plan.max_ctas\n"
                 "            activated = swiglu_quantize(\n"
                 "                gate_up,\n"
@@ -161,7 +164,7 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
                 '                *self.scales("w2"),\n'
                 "            )\n"
                 "            del gate_up\n"
-                '            down = self._gemm(activated, "w2", tiles, plan, 1, valid_rows=valid_rows)\n'
+                '            down = self._gemm(activated, "w2", tiles, plan, 1, valid_rows=valid_rows, alignments=alignments)\n'
             ),
         ),
         (
@@ -188,6 +191,7 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
                 "        tiles: torch.Tensor,\n"
                 "        plan: ExpertPlan,\n"
                 "        valid_rows: int | None = None,\n"
+                "        alignments: dict | None = None,\n"
                 "    ) -> torch.Tensor:\n"
             ),
         ),
@@ -202,26 +206,11 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
             ),
             """        m_select = valid_rows if valid_rows is not None else rows
         bm = self._block_m(name, m_select)
-        use_cache = getattr(self, "_use_align_cache", None)
-        if use_cache is None:
-            import os
-            use_cache = any(
-                os.environ.get(k, "").strip()
-                for k in (
-                    "INKLING2_OPT_MOE",
-                    "INKLING2_OPT_W4A4_TUNE",
-                    "INKLING2_OPT_MXFP8_MOE_TUNE",
-                    "INKLING2_OPT_DFLASH_LMHEAD",
-                    "INKLING2_OPT_DFLASH_BACKBONE",
-                    "INKLING2_OPT_TARGET_DENSE",
-                )
-            )
-            self._use_align_cache = use_cache
-        cache_key = (ids.data_ptr(), rows, bm)
-        cached = getattr(self, "_last_align", None)
-        if use_cache and name == "w2" and cached is not None and cached[0] == cache_key:
-            sorted_ids, expert_ids, count = cached[1]
-            self._last_align = None
+        # Both projections consume the same routed tiles in this forward.
+        # Their temporary ids tensors are allocated independently.
+        key = (rows, bm)
+        if alignments is not None and key in alignments:
+            sorted_ids, expert_ids, count = alignments[key]
         else:
             sorted_ids, expert_ids, count = moe_align_block_size(
                 ids,
@@ -229,10 +218,8 @@ PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
                 self.num_experts,
                 ignore_invalid_experts=True,
             )[:3]
-            if use_cache and name == "w13":
-                self._last_align = (cache_key, (sorted_ids, expert_ids, count))
-            elif name == "w2":
-                self._last_align = None
+            if alignments is not None:
+                alignments[key] = (sorted_ids, expert_ids, count)
 """,
         ),
         (

@@ -438,8 +438,7 @@ def tune_humming_experts_gb10(humming_experts: Any, nvfp4: bool, is_w4a4: bool) 
     tune_w4a16 = os.environ.get("INKLING2_OPT_W4A16_TUNE", "").strip() == "1"
     changed = False
     if is_w4a4 and tune_w4a4:
-        # Keyed by actual routed rows (tokens * topk). w13 & w2 share block_m on decode
-        # and prefill buckets so moe_align_block_size stays cached between w13 and w2.
+        # Keyed by routed rows. Reuse alignment only for equal block heights.
         w4a4_specs: dict[
             str,
             list[
@@ -586,11 +585,15 @@ def quantize_dflash_model_inplace(
         )
         embed_tokens = getattr(getattr(dflash_model, "model", None), "embed_tokens", None)
         embed_w = getattr(embed_tokens, "weight", None)
+        # With draft quantization disabled, vLLM can share the BF16 head.
+        # The draft logits processor still needs that weight.
+        draft_weight = getattr(getattr(dflash_model, "lm_head", None), "weight", None)
         freed = False
         if (
             embed_w is not None
             and embed_w.numel() > 0
             and target_lm_head.weight.data_ptr() != embed_w.data_ptr()
+            and (draft_weight is None or draft_weight.data_ptr() != target_lm_head.weight.data_ptr())
         ):
             target_lm_head.weight.data = target_lm_head.weight.data.new_empty((0,))
             freed = True
