@@ -18,5 +18,5 @@ echo "[pre-push] Running ruff check..."
 "${RUFF_CMD[@]}" check .
 
 echo "[pre-push] Checking shell and Python syntax..."
-bash -n serve.sh mods/*/*.sh tests/*.sh .githooks/pre-push
+for script in serve.sh mods/*/*.sh tests/*.sh .githooks/pre-push; do bash -n "$script"; done
 python3 -B -m py_compile mods/*/*.py scripts/*.py

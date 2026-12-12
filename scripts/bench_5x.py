@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""5-run statistical benchmark suite for Inkling 2 Mini on single DGX Spark.
+"""Statistical benchmark suite for Inkling 2 Mini on a single DGX Spark.
 
 Runs N=5 measured repeats for every workload and computes sample mean,
 sample variance, sample std, and 95% Student-t confidence intervals.
@@ -14,8 +14,10 @@ import json
 import math
 import re
 import statistics
+import threading
 import time
-import uuid
+from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.request import Request, urlopen
@@ -31,6 +33,27 @@ T_CRIT_95 = {
     7: 2.364624,
     8: 2.306004,
     9: 2.262157,
+    10: 2.228139,
+    11: 2.200985,
+    12: 2.178813,
+    13: 2.160369,
+    14: 2.144787,
+    15: 2.131450,
+    16: 2.119905,
+    17: 2.109816,
+    18: 2.100922,
+    19: 2.093024,
+    20: 2.085963,
+    21: 2.079614,
+    22: 2.073873,
+    23: 2.068658,
+    24: 2.063899,
+    25: 2.059539,
+    26: 2.055529,
+    27: 2.051831,
+    28: 2.048407,
+    29: 2.045230,
+    30: 2.042272,
 }
 
 CODE_SYSTEM = (
@@ -128,19 +151,15 @@ PROM_LINE = re.compile(
 
 def summarize(samples: list[float]) -> dict[str, Any]:
     n = len(samples)
-    mean = statistics.fmean(samples)
-    if n < 2:
-        return {"n": n, "mean": mean, "variance": 0.0, "std": 0.0, "ci95": 0.0, "samples": samples}
-    var = statistics.variance(samples)
-    std = math.sqrt(var)
-    t_crit = T_CRIT_95.get(n - 1, 1.96)
-    ci95 = t_crit * std / math.sqrt(n)
+    # Omit intervals without a variance estimate or a tabulated t quantile.
+    std = statistics.stdev(samples) if n > 1 else None
     return {
         "n": n,
-        "mean": mean,
-        "variance": var,
+        "mean": statistics.fmean(samples) if n else None,
+        "median": statistics.median(samples) if n else None,
+        "variance": statistics.variance(samples) if n > 1 else None,
         "std": std,
-        "ci95": ci95,
+        "ci95": T_CRIT_95[n - 1] * std / math.sqrt(n) if n - 1 in T_CRIT_95 else None,
         "samples": samples,
     }
 
@@ -157,32 +176,58 @@ def fetch_spec_metrics(base_url: str) -> dict[str, float] | None:
             text = resp.read().decode("utf-8", errors="replace")
     except (OSError, ValueError):
         return None
+    return parse_spec_metrics(text)
+
+
+def parse_spec_metrics(text: str) -> dict[str, float] | None:
+    # A dedicated single-engine server is required. Never sum unrelated series.
     names_to_keys = {v: k for k, v in SPEC_COUNTERS.items()}
-    out = {k: 0.0 for k in SPEC_COUNTERS}
-    found = False
+    names_to_keys["vllm:prompt_tokens_cached_total"] = "cached"
+    out = {}
+    engines = set()
     for line in text.splitlines():
-        if not line or line.startswith("#"):
-            continue
         m = PROM_LINE.match(line.strip())
         if not m:
             continue
-        k = names_to_keys.get(m.group(1))
-        if k is not None:
-            val = float(m.group(3))
-            if math.isfinite(val):
-                out[k] += val
-                found = True
-    return out if found else None
+        name, labels, raw = m.groups()
+        key = names_to_keys.get(name)
+        if name == "vllm:spec_decode_num_accepted_tokens_per_pos_total":
+            position = re.search(r'position="([0-9]+)"', labels or "")
+            if position:
+                key = "pos_" + position.group(1)
+        if key is not None:
+            engine = re.search(r'(?:^|,)\s*engine="([^"]*)"', labels or "")
+            if engine:
+                engines.add(engine[1])
+            val = float(raw)
+            if len(engines) > 1 or key in out or not math.isfinite(val) or val < 0:
+                return None
+            out[key] = val
+    return out if SPEC_COUNTERS.keys() <= out.keys() else None
 
 
-def spec_delta(before: dict[str, float] | None, after: dict[str, float] | None) -> dict[str, float] | None:
-    if not before or not after:
+def spec_delta(
+    before: dict[str, float] | None, after: dict[str, float] | None
+) -> dict[str, float] | None:
+    if (
+        not before
+        or not after
+        or before.keys() != after.keys()
+        or not SPEC_COUNTERS.keys() <= before.keys()
+    ):
         return None
-    d = {k: max(0.0, after[k] - before[k]) for k in SPEC_COUNTERS}
-    if d["draft"] > 0:
-        d["acceptance_pct"] = 100.0 * d["accepted"] / d["draft"]
-    if d["drafts"] > 0:
-        d["mean_accepted_len"] = 1.0 + d["accepted"] / d["drafts"]
+    d = {k: after[k] - before[k] for k in before}
+    if min(d.values()) < 0 or d["drafts"] <= 0 or d["draft"] < d["drafts"] or d["accepted"] > d["draft"]:
+        return None
+    positions = [v for k, v in d.items() if k.startswith("pos_")]
+    if positions and (
+        any(f"pos_{i}" not in d for i in range(len(positions)))
+        or sum(positions) != d["accepted"]
+        or max(positions) > d["drafts"]
+    ):
+        return None
+    d["acceptance_pct"] = 100.0 * d["accepted"] / d["draft"]
+    d["mean_accepted_len"] = 1.0 + d["accepted"] / d["drafts"]
     return d
 
 
@@ -196,7 +241,10 @@ def stream_chat(
     seed: int = 42,
     ignore_eos: bool = True,
     reasoning_effort: str | None = None,
+    thinking_budget: int | None = None,
     timeout: float = 300.0,
+    first_event: threading.Event | None = None,
+    on_tokens: Callable[[int, float, str, str], None] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": model,
@@ -207,10 +255,15 @@ def stream_chat(
         "seed": seed,
         "ignore_eos": ignore_eos,
         "stream": True,
-        "stream_options": {"include_usage": True},
+        "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+        "return_token_ids": True,
     }
     if reasoning_effort is not None:
         payload["chat_template_kwargs"] = {"reasoning_effort": reasoning_effort}
+    if thinking_budget is not None:
+        if not 0 <= thinking_budget < max_tokens:
+            raise ValueError("The thinking budget must be nonnegative and leave room for an answer")
+        payload["thinking_token_budget"] = thinking_budget
     req = Request(
         f"{base_url.rstrip('/')}/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
@@ -220,7 +273,11 @@ def stream_chat(
     t0 = time.perf_counter()
     first_t: float | None = None
     last_t: float | None = None
-    pieces: list[str] = []
+    pieces, answer, token_ids = [], [], []
+    first_count = last_count = 0
+    gaps_ms = []
+    finish_reason = None
+    done = False
     usage: dict[str, Any] | None = None
     with urlopen(req, timeout=timeout) as resp:
         for raw in resp:
@@ -229,6 +286,7 @@ def stream_chat(
                 continue
             data = line[5:].strip()
             if data == "[DONE]":
+                done = True
                 break
             ev = json.loads(data)
             if "error" in ev:
@@ -237,62 +295,97 @@ def stream_chat(
                 usage = ev["usage"]
             for ch in ev.get("choices") or []:
                 delta = ch.get("delta") or {}
-                txt = ""
-                for f in ("reasoning", "reasoning_content", "content"):
-                    v = delta.get(f)
-                    if isinstance(v, str) and v:
-                        txt += v
-                if txt:
+                finish_reason = ch.get("finish_reason") or finish_reason
+                txt = delta.get("content") or ""
+                reason = delta.get("reasoning") or delta.get("reasoning_content") or ""
+                pieces.append(reason + txt)
+                answer.append(txt)
+                token_ids.extend(ch.get("token_ids") or [])
+                # Use the count belonging to this event, including invisible tokens.
+                count = (ev.get("usage") or {}).get("completion_tokens", len(token_ids))
+                if count < last_count:
+                    raise ValueError("Stream token counter went backwards")
+                if count > last_count:
                     now = time.perf_counter()
-                    if first_t is None:
-                        first_t = now
+                    if last_t is not None:
+                        gaps_ms.append(1000 * (now - last_t))
                     last_t = now
-                    pieces.append(txt)
+                    last_count = count
+                    if first_t is None:
+                        first_t, first_count = last_t, count
+                        if first_event is not None:
+                            first_event.set()
+                    if on_tokens is not None:
+                        on_tokens(count, now - first_t, txt, reason)
     t1 = time.perf_counter()
-    assert usage is not None
-    if first_t is None:
-        first_t = t1
-    if last_t is None:
-        last_t = t1
-    pt = int(usage.get("prompt_tokens", 0))
-    ct = int(usage.get("completion_tokens", 0))
-    ttft = first_t - t0
-    span = max(1e-9, last_t - first_t)
-    decode_tps = max(0, ct - 1) / span if ct > 1 else 0.0
-    prefill_tps = pt / ttft if ttft > 0 else 0.0
+    if not done or not finish_reason or not usage:
+        raise ValueError("Incomplete stream, missing finish reason or usage")
+    pt, ct = int(usage["prompt_tokens"]), int(usage["completion_tokens"])
+    if ct <= 0 or (ignore_eos and (ct != max_tokens or finish_reason != "length")):
+        raise ValueError(f"Unexpected completion length {ct}/{max_tokens} ({finish_reason})")
     text = "".join(pieces)
+    final_answer = "".join(answer)
+    if not text.strip() or first_t is None or last_t is None or last_t <= first_t or last_count != ct:
+        raise ValueError("Unmeasurable stream: need text and two increasing timed token counts")
+    ttft, span = first_t - t0, last_t - first_t
+    if pt <= 0 or ttft <= 0:
+        raise ValueError("Unmeasurable prefill")
+    # Flag gross repetition without storing raw model output.
+    words = text.split()
+    repeats = Counter(tuple(words[i : i + 8]) for i in range(len(words) - 7))
+    repeated = max(repeats.values(), default=0) >= 6
     return {
         "prompt_tokens": pt,
+        "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
         "completion_tokens": ct,
+        "finish_reason": finish_reason,
+        "first_count": first_count,
         "ttft_s": ttft,
         "total_s": t1 - t0,
-        "decode_tps": decode_tps,
-        "prefill_tps": prefill_tps,
-        "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-        "text": text,
+        "decode_s": span,
+        "max_stream_gap_ms": max(gaps_ms),
+        "p95_stream_gap_ms": sorted(gaps_ms)[math.ceil(0.95 * len(gaps_ms)) - 1],
+        "decode_tps": (ct - first_count) / span,
+        "prefill_tps": pt / ttft,
+        "sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "token_sha256": hashlib.sha256(json.dumps(token_ids).encode()).hexdigest()
+        if len(token_ids) == ct
+        else None,
+        **(
+            {"prefix_512_sha256": hashlib.sha256(json.dumps(token_ids[:512]).encode()).hexdigest()}
+            if on_tokens is not None and len(token_ids) == ct and ct >= 512
+            else {}
+        ),
+        "prompt_sha256": hashlib.sha256(json.dumps(messages).encode()).hexdigest(),
+        "repeated": repeated,
+        "answer_chars": len(final_answer),
+        "reasoning_chars": len(text) - len(final_answer),
+        "text": final_answer,
     }
 
 
-def make_filler_prompt(approx_tokens: int, nonce: str, needles: list[tuple[str, str]] | None = None) -> str:
+def make_filler_prompt(
+    approx_tokens: int, nonce: str, needles: list[tuple[str, str]] | None = None
+) -> str:
     base_para = (
         "Distributed systems achieve fault tolerance through state machine replication, "
         "quorum consensus protocols, write-ahead logging, and deterministic recovery. "
         "Careful memory layout and batched scheduling minimize tail latency under mixed load. "
     )
-    n_paras = max(1, approx_tokens // 38)
+    n_paras = max(4, approx_tokens // 38)
     parts = [f"Session ID: {nonce}.\n"]
     positions = {}
     if needles:
         for idx, (k, v) in enumerate(needles):
             pos = int((idx + 1) * n_paras / (len(needles) + 1))
-            positions[pos] = f"\nIMPORTANT RECORD: The secret verification code for {k} is {v}.\n"
+            positions[pos] = f"\nPUBLIC CATALOG: The exhibit label for {k} is {v}.\n"
     for i in range(n_paras):
-        parts.append(f"[Block {i:04d} {nonce[:6]}] {base_para}")
+        parts.append(f"[Block {i:04d}] {base_para}")
         if i in positions:
             parts.append(positions[i])
     if needles:
         parts.append(
-            "\nReturn all three secret verification codes (ALPHA, BETA, GAMMA) verbatim in a single line, "
+            "\nReturn all three public exhibit labels (ALPHA, BETA, GAMMA) verbatim in a single line, "
             "followed by a concise technical explanation of consensus protocols."
         )
     else:
@@ -300,213 +393,303 @@ def make_filler_prompt(approx_tokens: int, nonce: str, needles: list[tuple[str, 
     return "".join(parts)
 
 
+def sized_prompt(base_url, model, target, nonce, needles=None):
+    """Size the *templated* chat request on the server before timing it."""
+    url = base_url.removesuffix("/v1") + "/tokenize"
+    approx = target * 4 // 5  # Avoid exceeding the model limit on the first estimate.
+    for _ in range(4):
+        prompt = make_filler_prompt(approx, nonce, needles)
+
+        def count(text):
+            data = json.dumps(
+                {
+                    "model": model,
+                    "messages": [{"role": "user", "content": text}],
+                    "chat_template_kwargs": {"reasoning_effort": "none"},
+                    "add_generation_prompt": True,
+                }
+            ).encode()
+            with urlopen(
+                Request(url, data=data, headers={"Content-Type": "application/json"}), timeout=120
+            ) as r:
+                return json.load(r)["count"]
+
+        n = count(prompt)
+        if 0 <= target - n <= 128:
+            for _ in range(3):
+                if n == target:
+                    return prompt
+                if n > target:
+                    break
+                prompt = prompt.replace("\n", " x" * (target - n) + "\n", 1)
+                n = count(prompt)
+        approx = round(approx * (target - 64) / n)
+    raise ValueError(f"Could not size prompt to {target} tokens")
+
+
+def summarize_round(outputs, before, after, wall=None):
+    spec = spec_delta(before, after)
+    result = {"before": before, "after": after, "spec": spec, "requests": outputs}
+    if spec:
+        result["per_position_pct"] = [
+            100 * spec[key] / spec["drafts"]
+            for key in sorted((key for key in spec if key.startswith("pos_")), key=lambda k: int(k[4:]))
+        ]
+    if wall is not None:
+        result["wall_s"] = wall
+        result["tps"] = sum(o["completion_tokens"] for o in outputs) / wall
+    else:
+        result["tps"] = statistics.fmean(o["decode_tps"] for o in outputs)
+        result["ttft_ms"] = 1000 * statistics.fmean(o["ttft_s"] for o in outputs)
+        # Client-side estimate. Only use aligned counters on isolated sequential requests.
+        result["step_ms"] = None
+        if spec and all(o["first_count"] == 1 for o in outputs):
+            generated = sum(o["completion_tokens"] - 1 for o in outputs)
+            # A final verification can accept up to K tokens past max_tokens.
+            # Retain the discrepancy for inspection. Larger deltas suggest unrelated traffic.
+            extra = spec["accepted"] + spec["drafts"] - generated
+            result["counter_excess_tokens"] = extra
+            k = len(result["per_position_pct"])
+            if 0 <= extra <= len(outputs) * k:
+                result["step_ms"] = 1000 * sum(o["decode_s"] for o in outputs) / spec["drafts"]
+    result["valid"] = all(not o["repeated"] and o.get("needles_found", 3) == 3 for o in outputs)
+    return result
+
+
+def compare_coding(reference, candidate):
+    """Require identical token IDs across every repeat and matching prompts."""
+
+    def hashes(config):
+        result = {}
+        for row in config["coding"]["tps"]["rounds"]:
+            for output in row["requests"]:
+                result.setdefault(output["task"], set()).add(
+                    (output["prompt_sha256"], output["token_sha256"])
+                )
+        return result
+
+    left, right = hashes(reference), hashes(candidate)
+    return {
+        task: len(left.get(task, set())) == 1
+        and left[task] == right.get(task)
+        and all(digest for _, digest in left[task])
+        for task, _ in CODE_TASKS
+    }
+
+
+def measure_round(args, base_url, model, name, r):
+    concurrency = int(name[1:]) if name in ("c4", "c8") else None
+
+    def request(
+        task, prompt, limit, temperature=0.0, seed=42, system=False, effort="none", first_event=None
+    ):
+        messages = [{"role": "user", "content": prompt}]
+        if system:
+            messages.insert(0, {"role": "system", "content": CODE_SYSTEM})
+        output = stream_chat(
+            base_url,
+            model,
+            messages,
+            max_tokens=limit,
+            temperature=temperature,
+            seed=seed,
+            reasoning_effort=effort,
+            timeout=600,
+            ignore_eos=name != "long" or args.fixed_long,
+            first_event=first_event,
+        )
+        output.update(task=task, seed=seed)
+        return output
+
+    warm = r < 0
+    nonce = f"{args.seed:08d}-{r + 1:05d}"
+    if name in ("prefill", "long", "mixed"):
+        length = args.long_tokens if name == "long" else args.prefill_tokens
+        needles = None
+        if name == "long":
+            needles = [
+                (key, hashlib.sha256(f"{nonce}-{key}".encode()).hexdigest()[:10].upper())
+                for key in ("ALPHA", "BETA", "GAMMA")
+            ]
+        prompt = sized_prompt(base_url, model, length, name + nonce, needles)
+    prefill_before = before = fetch_spec_metrics(base_url)
+    wall = None
+    if name == "coding":
+        outputs = [
+            request(task, prompt, 32 if warm else args.tokens, system=True)
+            for task, prompt in CODE_TASKS
+        ]
+    elif name == "sampled":
+        outputs = [
+            request(
+                f"sample-{i}",
+                p,
+                32 if warm else args.tokens,
+                0.6,
+                100 + r * 10 + i,
+                effort="high",
+            )
+            for i, p in enumerate(SAMPLED_PROMPTS)
+        ]
+    elif name == "mixed":
+        # Start a separate long prefill as soon as coding starts streaming.
+        started = threading.Event()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            chat = pool.submit(
+                request,
+                "active-chat",
+                CODE_TASKS[0][1],
+                args.tokens,
+                system=True,
+                first_event=started,
+            )
+            chat.add_done_callback(lambda _, event=started: event.set())
+            if not started.wait(timeout=600) or chat.done():
+                chat.result()
+                raise RuntimeError("Coding stream not active at prefill launch")
+            # The coding prompt can be cached. Isolate the subsequent prefill.
+            prefill_before = fetch_spec_metrics(base_url)
+            prefill = request("overlapping-prefill", prompt, 16)
+            if prefill["prompt_tokens"] != length or prefill["cached_tokens"]:
+                raise ValueError("Unexpected length or cache hit during mixed prefill")
+            outputs = [chat.result(), prefill]
+    elif concurrency:
+
+        def one(i):
+            p = f"[req={concurrency}-{nonce}-{i}] {CONC_PROMPTS[i % len(CONC_PROMPTS)]}"
+            return request(
+                f"req-{i}",
+                p,
+                32 if warm else args.concurrent_tokens,
+                0.6,
+                1000 + r * 100 + concurrency * 10 + i,
+            )
+
+        start = time.perf_counter()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+            outputs = list(pool.map(one, range(concurrency)))
+        wall = time.perf_counter() - start
+    else:
+        o = request(name, prompt, args.long_output_tokens if needles else 16)
+        if o["prompt_tokens"] != length or o["cached_tokens"]:
+            raise ValueError(
+                f"Expected {length} uncached tokens, got {o['prompt_tokens']} cached={o['cached_tokens']}"
+            )
+        if needles:
+            o["needles_found"] = sum(code in o["text"] for _, code in needles)
+        outputs = [o]
+    after = fetch_spec_metrics(base_url)
+    if (
+        name in ("long", "prefill", "mixed")
+        and prefill_before
+        and after
+        and "cached" in prefill_before
+        and "cached" in after
+    ):
+        cached = after["cached"] - prefill_before["cached"]
+        outputs[-1]["cached_tokens"] = cached
+        if cached != 0:
+            raise ValueError(f"Unexpected cached token delta for {name}: {cached}")
+    if warm:
+        return None
+    for o in outputs:
+        del o["text"]
+    row = summarize_round(outputs, before, after, wall)
+    if name == "long" and not args.fixed_long:
+        row["valid"] &= outputs[0]["finish_reason"] == "stop"
+    if name == "mixed":
+        row["tps"] = outputs[0]["decode_tps"]
+        row["ttft_ms"] = outputs[1]["ttft_s"] * 1000
+        row.pop("step_ms", None)
+    if name == "prefill":
+        row["tps"] = outputs[0]["prefill_tps"]
+        row.pop("step_ms", None)
+    return row
+
+
 def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
-    n_runs = args.runs
+    out = Path(args.out)
+    data = json.loads(out.read_text()) if out.exists() else {"configs": []}
+    if args.compare:
+        refs = [c for c in data["configs"] if c["label"] == args.compare]
+        if (
+            len(refs) != 1
+            or "coding" not in args.workloads
+            or not refs[0].get("valid")
+            or "rounds" not in refs[0].get("coding", {}).get("tps", {})
+        ):
+            raise ValueError("Need a unique valid reference with per-request coding measurements")
     base_url = args.base_url.rstrip("/")
     model = get_json(f"{base_url}/models")["data"][0]["id"]
-    print(f"Benchmarking label={args.label} runs={n_runs} model={model} url={base_url}", flush=True)
-
-    # Warmup
-    print("  warmup...", flush=True)
-    stream_chat(
-        base_url, model,
-        [{"role": "system", "content": CODE_SYSTEM}, {"role": "user", "content": CODE_TASKS[0][1]}],
-        max_tokens=128, temperature=0.0, reasoning_effort="none",
-    )
-
-    # 1. Coding suite (4 tasks x N runs, greedy temp=0, 512 tok, reasoning=none)
-    print(f"\n[1/5] Coding suite (4 tasks x {n_runs} runs, greedy, 512 tok)", flush=True)
-    for _, prompt in CODE_TASKS:
-        stream_chat(
-            base_url, model,
-            [{"role": "system", "content": CODE_SYSTEM}, {"role": "user", "content": prompt}],
-            max_tokens=16, temperature=0.0, seed=42, ignore_eos=True, reasoning_effort="none",
-        )
-    coding_run_tps: list[float] = []
-    coding_run_step_ms: list[float] = []
-    coding_run_ttft_ms: list[float] = []
-    coding_run_acc: list[float] = []
-    for r in range(n_runs):
-        m0 = fetch_spec_metrics(base_url)
-        task_tps = []
-        task_ttft = []
-        for _, prompt in CODE_TASKS:
-            res = stream_chat(
-                base_url, model,
-                [{"role": "system", "content": CODE_SYSTEM}, {"role": "user", "content": prompt}],
-                max_tokens=512, temperature=0.0, seed=42, ignore_eos=True, reasoning_effort="none",
-            )
-            task_tps.append(res["decode_tps"])
-            task_ttft.append(res["ttft_s"] * 1000.0)
-        m1 = fetch_spec_metrics(base_url)
-        sd = spec_delta(m0, m1) or {}
-        run_tps = statistics.fmean(task_tps)
-        run_ttft = statistics.fmean(task_ttft)
-        mean_len = sd.get("mean_accepted_len", 1.0)
-        step_ms = 1000.0 * mean_len / run_tps if run_tps > 0 else 0.0
-        coding_run_tps.append(run_tps)
-        coding_run_step_ms.append(step_ms)
-        coding_run_ttft_ms.append(run_ttft)
-        coding_run_acc.append(sd.get("acceptance_pct", 0.0))
-        print(
-            f"  run {r+1}/{n_runs}: {run_tps:.2f} tok/s | step={step_ms:.1f} ms | "
-            f"ttft={run_ttft:.1f} ms | acc={sd.get('acceptance_pct', 0.0):.1f}%",
-            flush=True,
-        )
-    coding_stats = summarize(coding_run_tps)
-    coding_step_stats = summarize(coding_run_step_ms)
-    coding_ttft_stats = summarize(coding_run_ttft_ms)
-    coding_acc_stats = summarize(coding_run_acc)
-    print(
-        f"  => Coding: {coding_stats['mean']:.2f} ± {coding_stats['ci95']:.2f} tok/s "
-        f"(var={coding_stats['variance']:.2f}, std={coding_stats['std']:.2f}) | "
-        f"step={coding_step_stats['mean']:.1f} ± {coding_step_stats['ci95']:.1f} ms",
-        flush=True,
-    )
-
-    # 2. Sampled decode (3 prompts x N runs, temp=0.6, 512 tok, reasoning=high)
-    print(f"\n[2/5] Sampled decode (3 prompts x {n_runs} runs, temp=0.6, 512 tok, reasoning=high)", flush=True)
-    sampled_run_tps: list[float] = []
-    for r in range(n_runs):
-        ptps = []
-        for idx, prompt in enumerate(SAMPLED_PROMPTS):
-            res = stream_chat(
-                base_url, model,
-                [{"role": "user", "content": prompt}],
-                max_tokens=512, temperature=0.6, seed=100 + r * 10 + idx,
-                ignore_eos=True, reasoning_effort="high",
-            )
-            ptps.append(res["decode_tps"])
-        run_tps = statistics.fmean(ptps)
-        sampled_run_tps.append(run_tps)
-        print(f"  run {r+1}/{n_runs}: {run_tps:.2f} tok/s (prompts={[round(x, 1) for x in ptps]})", flush=True)
-    sampled_stats = summarize(sampled_run_tps)
-    print(
-        f"  => Sampled: {sampled_stats['mean']:.2f} ± {sampled_stats['ci95']:.2f} tok/s "
-        f"(var={sampled_stats['variance']:.2f}, std={sampled_stats['std']:.2f})",
-        flush=True,
-    )
-
-    # 3. Concurrent throughput (4-req and 8-req x N runs, 256 tok, temp=0.6)
-    print(f"\n[3/5] Concurrent throughput (4-req & 8-req x {n_runs} runs, 256 tok, temp=0.6)", flush=True)
-    conc_stats: dict[str, dict[str, Any]] = {}
-    for conc in (4, 8):
-        samples = []
-        for r in range(n_runs):
-            def _one(i: int, run_idx: int = r, c: int = conc) -> dict[str, Any]:
-                prompt = f"[req={run_idx}-{i}-{uuid.uuid4().hex[:6]}] {CONC_PROMPTS[i % len(CONC_PROMPTS)]}"
-                return stream_chat(
-                    base_url, model,
-                    [{"role": "user", "content": prompt}],
-                    max_tokens=256, temperature=0.6, seed=1000 + run_idx * 100 + c * 10 + i,
-                    ignore_eos=True, reasoning_effort="none",
-                )
-            t0 = time.perf_counter()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
-                outs = list(ex.map(_one, range(conc)))
-            wall = time.perf_counter() - t0
-            total_tok = sum(o["completion_tokens"] for o in outs)
-            agg_tps = total_tok / wall
-            samples.append(agg_tps)
-            print(f"  {conc}-req run {r+1}/{n_runs}: {agg_tps:.2f} tok/s ({total_tok} tok in {wall:.2f}s)", flush=True)
-        st = summarize(samples)
-        conc_stats[str(conc)] = st
-        print(
-            f"  => {conc}-req: {st['mean']:.2f} ± {st['ci95']:.2f} tok/s "
-            f"(var={st['variance']:.2f}, std={st['std']:.2f})",
-            flush=True,
-        )
-
-    # 4. Warmed prefill (~32K actual tokens, 1 warmup + N measured runs)
-    print(f"\n[4/5] Warmed prefill (~32K tokens, 1 warmup + {n_runs} runs)", flush=True)
-    pf_samples: list[float] = []
-    pf_pts: list[int] = []
-    for rep in range(n_runs + 1):
-        p = make_filler_prompt(25000, uuid.uuid4().hex)
-        res = stream_chat(
-            base_url, model,
-            [{"role": "user", "content": p}],
-            max_tokens=16, temperature=0.0, ignore_eos=True, reasoning_effort="none",
-        )
-        if rep > 0:
-            pf_samples.append(res["prefill_tps"])
-            pf_pts.append(res["prompt_tokens"])
-            print(f"  run {rep}/{n_runs}: {res['prefill_tps']:.1f} tok/s (pt={res['prompt_tokens']})", flush=True)
-    pf_stats = summarize(pf_samples)
-    pf_stats["mean_prompt_tokens"] = round(statistics.fmean(pf_pts))
-    print(
-        f"  => Prefill 32K: {pf_stats['mean']:.1f} ± {pf_stats['ci95']:.1f} tok/s "
-        f"(var={pf_stats['variance']:.1f}, std={pf_stats['std']:.1f})",
-        flush=True,
-    )
-
-    # 5. Long-context decode (~41K actual tokens, N runs, 256 tok, temp=0)
-    print(f"\n[5/5] Long-context decode (~41K tokens, {n_runs} runs, 256 tok, temp=0)", flush=True)
-    needles = [("ALPHA", "QUARTZ-4819"), ("BETA", "COPPER-7302"), ("GAMMA", "COBALT-9154")]
-    long_tps: list[float] = []
-    long_step_ms: list[float] = []
-    long_acc: list[float] = []
-    long_needles: list[int] = []
-    for r in range(n_runs):
-        long_prompt = make_filler_prompt(32000, uuid.uuid4().hex, needles=needles)
-        m0 = fetch_spec_metrics(base_url)
-        res = stream_chat(
-            base_url, model,
-            [{"role": "user", "content": long_prompt}],
-            max_tokens=256, temperature=0.0, seed=42, ignore_eos=True, reasoning_effort="none",
-        )
-        m1 = fetch_spec_metrics(base_url)
-        sd = spec_delta(m0, m1) or {}
-        found = sum(1 for _, code in needles if code in res["text"])
-        mean_len = sd.get("mean_accepted_len", 1.0)
-        step_ms = 1000.0 * mean_len / res["decode_tps"] if res["decode_tps"] > 0 else 0.0
-        long_tps.append(res["decode_tps"])
-        long_step_ms.append(step_ms)
-        long_acc.append(sd.get("acceptance_pct", 0.0))
-        long_needles.append(found)
-        print(
-            f"  run {r+1}/{n_runs}: {res['decode_tps']:.2f} tok/s | step={step_ms:.1f} ms | "
-            f"acc={sd.get('acceptance_pct', 0.0):.1f}% | pt={res['prompt_tokens']} | needles={found}/3",
-            flush=True,
-        )
-    long_tps_stats = summarize(long_tps)
-    long_step_stats = summarize(long_step_ms)
-    long_acc_stats = summarize(long_acc)
-    print(
-        f"  => Decode 41K: {long_tps_stats['mean']:.2f} ± {long_tps_stats['ci95']:.2f} tok/s "
-        f"(var={long_tps_stats['variance']:.2f}, std={long_tps_stats['std']:.2f}) | "
-        f"step={long_step_stats['mean']:.1f} ± {long_step_stats['ci95']:.1f} ms | "
-        f"needles={sum(long_needles)}/{3 * n_runs}",
-        flush=True,
-    )
-
+    print(f"Benchmarking {args.label}, {model}, n={args.runs}", flush=True)
     result = {
         "label": args.label,
         "model": model,
-        "runs": n_runs,
-        "coding": {
-            "tps": coding_stats,
-            "step_ms": coding_step_stats,
-            "ttft_ms": coding_ttft_stats,
-            "acceptance_pct": coding_acc_stats,
-        },
-        "sampled": {"tps": sampled_stats},
-        "concurrency": conc_stats,
-        "prefill_32k": pf_stats,
-        "decode_41k": {
-            "tps": long_tps_stats,
-            "step_ms": long_step_stats,
-            "acceptance_pct": long_acc_stats,
-            "needles_found": long_needles,
-        },
+        "runs": args.runs,
+        "schema": 2,
+        "settings": {k: v for k, v in vars(args).items() if k not in {"out", "base_url"}},
+        "concurrency": {},
+        "valid": True,
     }
-    if args.out:
-        out_path = Path(args.out)
-        data = json.loads(out_path.read_text()) if out_path.exists() else {"configs": []}
-        data["configs"] = [c for c in data["configs"] if c["label"] != args.label]
-        data["configs"].append(result)
-        out_path.write_text(json.dumps(data, indent=2) + "\n")
-        print(f"\nSaved results to {out_path}", flush=True)
+
+    for name in args.workloads:
+        length = args.long_tokens if name == "long" else args.prefill_tokens
+        rounds = []
+        concurrency = int(name[1:]) if name in ("c4", "c8") else None
+        for r in range(0 if args.no_warmup else -1, args.runs):
+            try:
+                row = measure_round(args, base_url, model, name, r)
+            except (OSError, ValueError, RuntimeError) as exc:
+                # Preserve earlier rounds. Do not include raw server responses or URLs in the file.
+                print(f"{name} round {r + 1} failed: {exc}", flush=True)
+                result["valid"] = False
+                result.setdefault("errors", []).append(
+                    {"workload": name, "round": r + 1, "error": type(exc).__name__}
+                )
+                break
+            if row is None:
+                continue
+            rounds.append(row)
+            summary = f"{name} {r + 1}: {row['tps']:.2f} tok/s, valid={row['valid']}"
+            if (needles_present := row["requests"][0].get("needles_found")) is not None:
+                summary += f", needles={needles_present}/3"
+            print(summary, flush=True)
+        valid = [row for row in rounds if row["valid"]]
+        result["valid"] &= len(valid) == len(rounds)
+        stats = summarize([row["tps"] for row in valid])
+        print(f"{name}: median={stats['median']}, mean={stats['mean']}, CI ±{stats['ci95']}", flush=True)
+        stats["rounds"] = rounds
+        if concurrency:
+            result["concurrency"][str(concurrency)] = stats
+        elif name == "mixed":
+            result["mixed"] = {
+                "active_chat_tps": stats,
+                "prefill_ttft_ms": summarize([row["ttft_ms"] for row in valid]),
+            }
+            for field in ("p95_stream_gap_ms", "max_stream_gap_ms"):
+                result["mixed"][field] = summarize([row["requests"][0][field] for row in valid])
+        elif name == "prefill":
+            result["prefill_32k" if length == 32768 else f"prefill_{length}"] = stats
+        else:
+            key = name if name != "long" else ("decode_41k" if length == 40960 else f"decode_{length}")
+            result[key] = {
+                "tps": stats,
+                "ttft_ms": summarize([row["ttft_ms"] for row in valid]),
+                "step_ms": summarize([row["step_ms"] for row in valid if row["step_ms"] is not None]),
+                "acceptance_pct": summarize(
+                    [row["spec"]["acceptance_pct"] for row in valid if row["spec"]]
+                ),
+            }
+            if name == "long":
+                result[key]["needles_found"] = [row["requests"][0]["needles_found"] for row in rounds]
+    if args.compare:
+        result["comparison"] = compare_coding(refs[0], result)
+        result["valid"] &= all(result["comparison"].values())
+        print("Greedy token matches", result["comparison"])
+    data["configs"].append(result)
+    tmp = out.with_suffix(out.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
+    tmp.replace(out)
     return result
 
 
@@ -514,6 +697,27 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--label", required=True)
     ap.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
+    ap.add_argument("--compare", help="Check greedy token hashes against a label already in --out")
     ap.add_argument("--runs", type=int, default=5)
+    ap.add_argument("--no-warmup", action="store_true", help="Skip the warmup round for cold checks")
+    ap.add_argument(
+        "--seed", type=int, default=42, help="Seed for matched document and concurrency prompts"
+    )
+    ap.add_argument("--tokens", type=int, default=512)
+    ap.add_argument("--concurrent-tokens", type=int, default=256)
+    ap.add_argument(
+        "--long-output-tokens", type=int, default=1024, help="Generation budget for retrieval"
+    )
+    ap.add_argument("--fixed-long", action="store_true", help="Ignore EOS for fixed-length long decode")
+    ap.add_argument("--prefill-tokens", type=int, default=32768)
+    ap.add_argument("--long-tokens", type=int, default=40960)
+    workloads = ["coding", "sampled", "c4", "c8", "prefill", "long"]
+    ap.add_argument("--workloads", nargs="+", choices=[*workloads, "mixed"], default=workloads)
     ap.add_argument("--out", required=True)
-    run_benchmark(ap.parse_args())
+    args = ap.parse_args()
+    if len(args.workloads) != len(set(args.workloads)):
+        ap.error("Each workload can only be selected once")
+    if args.runs < 1 or min(args.tokens, args.concurrent_tokens, args.long_output_tokens) < 2:
+        ap.error("Require at least one run and two output tokens")
+    if not run_benchmark(args)["valid"]:
+        raise SystemExit("Quality gate failed. Invalid rounds were saved and excluded from summaries.")

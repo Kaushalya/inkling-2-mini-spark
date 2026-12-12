@@ -10,6 +10,8 @@
 
 ---
 
+> **Reading the results.** Sections 1–7 describe the November experiments. Section 8 is a separate five-repeat sweep of the later kernels. The profile called `lossless` in that sweep is now `tuned`. It retained weight precision but changed coda activations. The launcher now reserves `lossless` for draft-only changes. See the [December validation](VALIDATION.md) for current measurements and limitations.
+
 ## 1. End-to-End Controlled Benchmark Sweep (17 Configurations)
 
 All 17 configurations (`baseline_humming_dflash2` plus Phase 1 `exp1`–`exp7` and Phase 2 profile-guided `exp8`–`exp16`) were benchmarked on the same host with the same frozen workload:
@@ -77,7 +79,7 @@ To pinpoint where the remaining decode step time went after Phase 1, we captured
 
 - **Wall span:** `526.65 ms` (**`43.89 ms/iter`**, range `38.38–48.33 ms/iter` across the 12 profiled steps)
 - **GPU utilization:** **98.9% busy** (`43.41 ms/iter` active; only **`0.48 ms/iter`** CPU/idle gaps)
-- **PDL overlap separation:** Raw summed kernel time was `69.82 ms/iter` because `_situ_quantize_kernel` (`15.18 ms` raw → `0.10 ms` exclusive) and `_combine_kernel` (`9.09 ms` raw → `0.07 ms` exclusive) launch concurrently via Hopper/Blackwell PDL (`gdc_wait`) and spin-wait on the preceding MoE GEMM. Attributing exclusive completion-delta wall time gives the exact breakdown of the `43.89 ms/iter`:
+- **PDL overlap separation:** Raw summed kernel time was `69.82 ms/iter` because `_situ_quantize_kernel` (`15.18 ms` raw → `0.10 ms` exclusive) and `_combine_kernel` (`9.09 ms` raw → `0.07 ms` exclusive) launch concurrently via Hopper/Blackwell PDL (`gdc_wait`) and spin-wait on the preceding MoE GEMM. Attributing exclusive completion-delta wall time estimates the breakdown of the `43.89 ms/iter`:
 
 | Component | Calls/iter | Excl ms/iter | Wall % | Measured Bandwidth / Notes |
 | --- | ---: | ---: | ---: | --- |
@@ -95,7 +97,7 @@ To pinpoint where the remaining decode step time went after Phase 1, we captured
 
 Key profile takeaways that drove Phase 2:
 1. **MoE preparation overhead is already tiny (`1.03 ms/iter`, 2.4%)** — rewriting Inkling's MoE layout to eliminate `_prepare_rows` (`0.12 ms/iter`) is low-leverage.
-2. **88% of decode wall time is pure memory-bound weight streaming already near GB10's physical bandwidth ceiling (~220–247 GB/s).**
+2. Large weight-streaming kernels account for most of this MXFP8 trace. The reported GB/s values are effective rates.
 3. **The three largest remaining reducible weight streams** were Target Dense MXFP8 (`6.17 ms/iter`), the 4 MXFP8 Coda MoE layers (`3.95 ms/iter`), and Target `lm_head` MXFP8 (`2.10 ms/iter`) — **12.22 ms/iter** of 8-bit weights reducible to 4-bit NVFP4 (~6 ms/step savings).
 
 ---
@@ -106,11 +108,11 @@ Key profile takeaways that drove Phase 2:
 | --- | --- | --- |
 | `baseline_humming_dflash2` | `./serve.sh dflash2` defaults | Reference baseline (`55.77` coding, `50.91` sampled, `107.9`/`178.4` 4/8-req, `2,851` 32K prefill, `47.03` @ 41K). |
 | `exp1_fp8_kv` | `--kv-cache-dtype fp8` | Expands KV capacity **+57%** (`1.45M → 2.28M` tok, `8.71×` at 262K) and trims 1-req step latency 2–4%, but slows 32K prefill (−6.5%) and 4/8-req concurrency (−5–7%) due to FP8→BF16 dequant in Triton `_load_fp8_kv`. |
-| `exp2_dflash2_quant` | `INKLING2_OPT_DFLASH_LMHEAD=nvfp4`<br>`INKLING2_OPT_DFLASH_BACKBONE=mxfp8` | **Best strictly target-lossless config.** Target weights/activations/`lm_head` untouched; **4/4 bitwise-identical greedy hashes** with baseline; +5.9% coding, +6.5% sampled, +6.3% 4-req, +9.2% decode @ 41K. |
+| `exp2_dflash2_quant` | `INKLING2_OPT_DFLASH_LMHEAD=nvfp4`<br>`INKLING2_OPT_DFLASH_BACKBONE=mxfp8` | **Draft-only quantization.** Target weights/activations/`lm_head` untouched; **4/4 bitwise-identical greedy hashes** with baseline; +5.9% coding, +6.5% sampled, +6.3% 4-req, +9.2% decode @ 41K. |
 | `exp3_moe_w4a16_sk` | `INKLING2_OPT_MOE=w4a16_sk` | BF16 activations raised coding acceptance `34.3% → 39.1%`, but Stream-K BF16 atomics broke greedy determinism and W4A16 regressed 8-req throughput (`165.5` vs. `178.4 tok/s`). |
 | `exp4_lossless_stack` | `INKLING2_OPT_MOE=mxfp8_only`, draft quant, sparse CG | Keeps deterministic W4A4 on NVFP4 layers with cached alignment, switches the 4 MXFP8 coda layers to Humming MXFP8 W8A16, and trims graph memory −21%. Lifts 32K prefill **+10.6%** (`3,154 tok/s`). |
 | `exp5_target_dense_mxfp8` | `exp4` + `INKLING2_OPT_TARGET_DENSE=mxfp8` | Online block-32 MXFP8 W8A16 on target `qkvr` + `wo_ud` (BF16 target `lm_head`). Coding `70.88 tok/s` (+27.1%), sampled `60.42 tok/s` (+18.7%). |
-| `exp6_mxfp8_all` | `exp4` + `INKLING2_OPT_TARGET_DENSE=mxfp8_all` | **Best greedy coding & 41K decode config (MXFP8 recipe).** Also quantizes target `lm_head` to MXFP8 W8A16: **73.40 tok/s** coding (+31.6%, `36.9%` acc), **68.41 tok/s** sampled (+34.4%), **126.1 / 191.1 tok/s** 4/8-req, **60.11 tok/s** @ 41K. |
+| `exp6_mxfp8_all` | `exp4` + `INKLING2_OPT_TARGET_DENSE=mxfp8_all` | **Best coding and 41K rates in Phase 1.** Also quantizes target `lm_head` to MXFP8 W8A16: **73.40 tok/s** coding (+31.6%, `36.9%` acc), **68.41 tok/s** sampled (+34.4%), **126.1 / 191.1 tok/s** 4/8-req, **60.11 tok/s** @ 41K. |
 | `exp7_mxfp8_all_b4096` | `exp6` + `--max-num-batched-tokens 4096` | Peak 32K prefill (**3,335.5 tok/s**, +17.0% vs. baseline) and 4/4 hashes vs. `exp6`, at the cost of KV capacity (`1.45M → 1.11M`) and 8-req (`182.0 tok/s`). |
 | `exp8_lossless_v2` | `exp4` + `INKLING2_OPT_DFLASH_BACKBONE=nvfp4` + `INKLING2_OPT_DFLASH_CONV=1` + `INKLING2_OPT_W4A4_TUNE=1` | Quantizing the 5-layer DFlash2 draft backbone to NVFP4 dropped acceptance (`31.4%` coding, `23.8%` @ 41K) and hurt 8-req (`150.3 tok/s`). Proved DFlash2 backbone should stay MXFP8. |
 | `exp9_mxfp8_w4a16_tuned` | `mxfp8_all` + `INKLING2_OPT_MOE=w4a16` + `INKLING2_OPT_W4A16_TUNE=1` + `DFLASH_BACKBONE=nvfp4` | GB10-tuned W4A16 matched W4A4 step time (`48.0 ms/step`), lifting 4-req to `128.0 tok/s`, but regressed prefill (`2,854 tok/s`) and 8-req (`178.1 tok/s`). |
@@ -118,7 +120,7 @@ Key profile takeaways that drove Phase 2:
 | `exp11_max_nvfp4` | `MOE=coda_nvfp4` + `W4A4_TUNE=1` + `W4A16_TUNE=1` + `TARGET_DENSE=nvfp4_all` + `DFLASH_BACKBONE=nvfp4` | Cut mean step latency to **`42.5 ms/step`** and model footprint to **`17.99 GiB`** (`1.504M` KV tok), hitting `73.60 tok/s` coding, `199.16 tok/s` 8-req, and `61.49 tok/s` @ 41K, though `DFLASH_BACKBONE=nvfp4` capped acceptance (`30.6%`). |
 | `exp12_mxfp8_w4a16_tuned` | `exp9` with `DFLASH_BACKBONE=mxfp8` | Restoring MXFP8 DFlash2 did not overtake `exp6` (`67.84` coding, `2,866` prefill) and **failed the 94K needle check** with token repetition. Ruled out. |
 | `exp13_nvfp4_dense_mxfp8_head` | `exp10` with `DFLASH_BACKBONE=mxfp8` | Restored coding acceptance to `35.2%` (`43.9 ms/step`, `195.86 tok/s` 8-req) and passed all quality checks including executable Python unittest and 94K 3/3 needles. |
-| **`exp14_max_nvfp4_dflash_mxfp8`** | **`MOE=coda_nvfp4` + `W4A4_TUNE=1` + `W4A16_TUNE=1` + `TARGET_DENSE=nvfp4_all` + `DFLASH_BACKBONE=mxfp8`** | **Fastest sampled reasoning, concurrency, step latency & lowest VRAM (NVFP4 recipe).** Cuts mean step time to **`43.2 ms/step`** (−26.8% vs. baseline, −11.7% vs. `exp6`), shrinks model memory to **`18.20 GiB`** (`1.501M` KV tok), sets new records on **sampled decode (`75.97 tok/s`, +49.2%)**, **4-req (`140.30 tok/s`, +30.0%)**, and **8-req (`207.94 tok/s`, +16.6% — first >200 tok/s config)**, and passed every quality check. |
+| **`exp14_max_nvfp4_dflash_mxfp8`** | **`MOE=coda_nvfp4` + `W4A4_TUNE=1` + `W4A16_TUNE=1` + `TARGET_DENSE=nvfp4_all` + `DFLASH_BACKBONE=mxfp8`** | **Highest sampled and concurrent rates in Phase 2.** Cuts mean step time to **`43.2 ms/step`** (−26.8% vs. baseline, −11.7% vs. `exp6`), shrinks model memory to **`18.20 GiB`** (`1.501M` KV tok), sets new records on **sampled decode (`75.97 tok/s`, +49.2%)**, **4-req (`140.30 tok/s`, +30.0%)**, and **8-req (`207.94 tok/s`, +16.6%)**, and passed every quality check. |
 | `exp15_mxfp8_dense_coda_nvfp4` | `exp6` + `MOE=coda_nvfp4` + `W4A4_TUNE=1` + `W4A16_TUNE=1` | Isolates NVFP4 on only the 4 coda MoE layers (`47.3 ms/step`, `73.23` coding at `35.3%` acc, `137.0 / 204.6 tok/s` 4/8-req). |
 | `exp16_nvfp4_dense_coda_mxfp8_head` | `exp14` with `TARGET_DENSE=nvfp4_mxfp8_head` (MXFP8 target `lm_head`) | Did not recover greedy acceptance (`31.3%`) and trailed `exp14` across all metrics (`70.39` coding, `71.85` sampled, `130.9 / 206.0` 4/8-req). |
 
@@ -166,36 +168,24 @@ Measured directly on GB10 inside `vllm/vllm-openai:inkling-2-mini`:
 
 | Profile | Math (`17*23+19=410`) | Tool Calling (`get_weather`) | 3-Needle @ 30K | 3-Needle @ 94K | Notes |
 | --- | --- | --- | --- | --- | --- |
-| `exp2` (`lossless`) | PASS | PASS | 3/3 | 3/3 | **4/4 bitwise-identical greedy hashes** vs. baseline (`exp8` lossless also confirmed `max_tokens=3072` truncation explains the earlier Python length limit) |
+| `exp2` (`lossless`) | PASS | PASS | 3/3 | 3/3 | **4/4 bitwise-identical greedy hashes** vs. baseline (`exp8` also confirmed `max_tokens=3072` truncation explains the earlier Python length limit) |
 | `exp6` (`mxfp8`) | PASS (`410`) | PASS | 3/3 (`13.3 s`) | 3/3 (`42.4 s`) | Highest greedy coding acceptance (`36.9%`, above baseline `34.3%`) |
 | `exp14` (`nvfp4`) | PASS (`410`) | PASS | 3/3 (`14.0 s`) | 3/3 (`41.2 s`) | Also passed executable Python unittest check (`PASS=True`); ~6-point lower greedy coding acceptance (`30.3%`) due to 4-bit target quantization, with strong sampled reasoning acceptance (`30.9%`) |
 | `exp12` (`w4a16_tuned`) | PASS | PASS | 3/3 | **FAIL (0/3)** | Degenerated into repetition at 94K context; excluded from recipes |
 
 ---
 
-## 6. Packaged Profiles (Three-Tier Pareto Frontier)
+## 6. Historical recipes and current names
 
-All three winning tiers are packaged in [`serve.sh`](../serve.sh) using [mods/inkling2-perf-opt](../mods/inkling2-perf-opt/README.md):
+| November experiment | Current launch command | Scope |
+| --- | --- | --- |
+| exp2 | `./serve.sh lossless` | Draft-only quantization. The 4/4 hashes refer to the original exp2 sample. |
+| exp6 | `./serve.sh mxfp8` | Later versions also tune W4A4 and MXFP8 schedules. |
+| exp14 | `./serve.sh nvfp4` | Quantizes target dense projections, output head and coda. |
 
-```bash
-# 1. Strictly target-lossless (exp2_dflash2_quant — 4/4 exact baseline hashes)
-./serve.sh lossless
+## 7. Limits of the profile
 
-# 2. Best greedy coding & 41K long-context decode (exp6_mxfp8_all — 73.40 coding, 60.11 @ 41K)
-./serve.sh mxfp8
-
-# 3. Fastest sampled reasoning, 4/8-req concurrency & lowest VRAM (exp14_max_nvfp4_dflash_mxfp8 — 75.97 sampled, 140.3 / 207.9 4/8-req, 43.2 ms/step, 18.2 GiB)
-./serve.sh nvfp4
-```
-
----
-
-## 7. Remaining Ceiling on Single GB10
-
-With `exp14` streaming 4-bit weights across all 48 MoE visits, dense projections, and `lm_head` at **~212–253 GB/s** (**98.9% GPU utilization**), single-GPU decode on GB10 is now at the LPDDR5X physical bandwidth wall (`~43 ms/step`). Further single-Spark speedups beyond this point require either:
-1. **Higher speculative acceptance** (e.g., a DFlash2 draft model tuned for quantized targets or tree/multi-branch verification),
-2. **SM121 Triton attention & native FP8 KV kernel optimization** (`attention_sm90.py` / `_load_fp8_kv`) for ultra-long contexts (`>100K` tokens) where KV reads overtake weight streaming, or
-3. **On-disk caching of repacked Humming weights** to reduce cold startup time (~110 s model load).
+The 98.9% GPU busy measurement comes from **exp6**, using MXFP8. Effective bandwidth of individual kernels and GPU busy time do not establish sustained DRAM saturation for NVFP4. Profile NVFP4 directly before attributing a hard ceiling to the hardware. Per-position acceptance, the number of distinct routed experts and KV reads all affect the cost of a verification step.
 
 ---
 
@@ -214,14 +204,14 @@ Following the Phase 2 profile, we fixed `HummingNVFP4Experts.bmm` to pass actual
 
 ### Live End-to-End 5-Run Statistical Sweep (`scripts/bench_5x.py`, Single DGX Spark GB10)
 
-All four packaged `serve.sh` profiles (`dflash2`, `lossless`, `mxfp8`, `nvfp4`) were run for **`n = 5` independent repeats per benchmark** on the same host. Confidence intervals are two-sided 95% Student-$t$ intervals ($df = 4$, $t_{0.975,4} = 2.7764$).
+The original harness ran **five repeats** per benchmark on the same host. The `tuned` row is the old `lossless` setting. The original raw samples were not committed. The step estimates mixed an aggregate acceptance ratio with the mean task rate, and random long prompts varied in length. Treat small differences cautiously. Confidence intervals are two-sided 95% Student-$t$ intervals ($df = 4$, $t_{0.975,4} = 2.7764$).
 
 #### Mean ± 95% CI
 
 | Profile | Coding (tok/s) | Mean Step (ms) | Sampled (tok/s) | 4-req (tok/s) | 8-req (tok/s) | PF 32K (tok/s) | Dec 41K (tok/s) | 41K Step (ms) | Model Mem / KV Cap |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `dflash2` (baseline) | 56.52 ± 0.42 | 59.8 ± 0.4 | 51.89 ± 1.76 | 96.91 ± 7.73 | 156.25 ± 2.79 | 2,748.5 ± 203.1 | 44.39 ± 1.80 | 66.2 ± 0.3 | 20.83 GiB / 1.442M |
-| **`lossless` (GB10 tune)** | **64.66 ± 0.91** (+14.4%) | 52.8 ± 0.8 | **61.29 ± 3.07** (+18.1%) | 105.70 ± 7.95 (+9.1%) | 168.37 ± 3.78 (+7.8%) | 3,261.0 ± 38.5 (+18.6%) | **49.90 ± 2.27** (+12.4%) | 58.8 ± 0.5 | 20.70 GiB / 1.443M |
+| **`tuned` (GB10 tune)** | **64.66 ± 0.91** (+14.4%) | 52.8 ± 0.8 | **61.29 ± 3.07** (+18.1%) | 105.70 ± 7.95 (+9.1%) | 168.37 ± 3.78 (+7.8%) | 3,261.0 ± 38.5 (+18.6%) | **49.90 ± 2.27** (+12.4%) | 58.8 ± 0.5 | 20.70 GiB / 1.443M |
 | **`mxfp8` (GB10 tune)** | 73.37 ± 0.68 (+29.8%) | 46.6 ± 0.4 | 71.35 ± 4.24 (+37.5%) | 119.75 ± 2.94 (+23.6%) | 177.36 ± 12.91 (+13.5%) | 3,221.9 ± 29.4 (+17.2%) | 54.03 ± 2.80 (+21.7%) | 52.8 ± 0.8 | 19.92 GiB / 1.462M |
 | **`nvfp4` (GB10 tune)** | **74.25 ± 2.04** (+31.4%) | **41.7 ± 1.1** | **76.13 ± 2.97** (+46.7%) | **133.01 ± 9.23** (+37.3%) | **194.44 ± 8.58** (+24.4%) | **3,283.3 ± 19.5** (+19.5%) | **60.26 ± 1.28** (+35.8%) | **46.7 ± 0.7** | **17.58 GiB / 1.508M** |
 
@@ -230,6 +220,6 @@ All four packaged `serve.sh` profiles (`dflash2`, `lossless`, `mxfp8`, `nvfp4`) 
 | Profile | Coding ($s^2$ / $s$) | Sampled ($s^2$ / $s$) | 4-req ($s^2$ / $s$) | 8-req ($s^2$ / $s$) | PF 32K ($s^2$ / $s$) | Dec 41K ($s^2$ / $s$) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `dflash2` | 0.11 / 0.34 | 2.02 / 1.42 | 38.71 / 6.22 | 5.05 / 2.25 | 26,756.4 / 163.6 | 2.11 / 1.45 |
-| `lossless` | 0.54 / 0.73 | 6.12 / 2.47 | 41.04 / 6.41 | 9.29 / 3.05 | 961.4 / 31.0 | 3.34 / 1.83 |
+| `tuned` | 0.54 / 0.73 | 6.12 / 2.47 | 41.04 / 6.41 | 9.29 / 3.05 | 961.4 / 31.0 | 3.34 / 1.83 |
 | `mxfp8` | 0.30 / 0.55 | 11.67 / 3.42 | 5.60 / 2.37 | 108.12 / 10.40 | 559.1 / 23.6 | 5.07 / 2.25 |
 | `nvfp4` | 2.69 / 1.64 | 5.73 / 2.39 | 55.27 / 7.43 | 47.75 / 6.91 | 247.9 / 15.7 | 1.05 / 1.03 |

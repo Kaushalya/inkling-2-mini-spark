@@ -18,18 +18,18 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Shell syntax check
-        run: bash -n serve.sh mods/*/*.sh tests/*.sh
+        run: for script in serve.sh mods/*/*.sh tests/*.sh .githooks/pre-push; do bash -n "$script" || exit 1; done
 
       - name: ShellCheck
         run: shellcheck -S warning serve.sh mods/*/*.sh tests/*.sh
 
       - name: Python syntax check
-        run: python3 -B -m py_compile mods/*/*.py
+        run: python3 -B -m py_compile mods/*/*.py scripts/*.py
 
       - name: Ruff check
         uses: astral-sh/ruff-action@v3
         with:
-          args: check mods/
+          args: check .
 
   test:
     name: Unit Tests
@@ -51,3 +51,6 @@ jobs:
 
       - name: Test serve.sh CLI
         run: ./tests/test_serve.sh
+
+      - name: Benchmark tests
+        run: python3 -m unittest discover -s tests

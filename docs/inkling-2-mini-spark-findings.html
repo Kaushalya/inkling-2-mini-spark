@@ -92,7 +92,7 @@
   <header>
     <p class="meta">Benchmark report · <time datetime="2026-11-28">28 November 2026</time> · One DGX Spark</p>
     <h1>Inkling 2 Mini on DGX Spark</h1>
-    <p class="lede">Replacing the bundled DSpark drafter (~36 tok/s) with Inco AI’s DFlash2 drafter and Humming’s NVFP4 expert kernels set a <strong>55.77 tok/s</strong> greedy coding and <strong>50.91 tok/s</strong> high-reasoning baseline on one GB10 DGX Spark. Profile-guided kernel tuning and online Humming quantization then established a three-tier Pareto frontier: <strong>59.04 tok/s</strong> (+5.9%) with 100% target-lossless draft quantization, <strong>73.40 tok/s</strong> (+31.6% coding, <strong>60.11 tok/s</strong> at 41K) with full MXFP8 dense and coda kernels, and <strong>75.97 tok/s</strong> (+49.2% high-reasoning, <strong>140.3 / 207.9 tok/s</strong> at 4/8 requests, <strong>43.2 ms/step</strong>) with full NVFP4 target quantization.</p>
+    <p class="lede">This archive covers the 17 configurations tested in November. In the subsequent five-repeat sweep NVFP4 averaged 74.25 coding and 76.13 sampled tokens/s. Its 0.88 tok/s coding lead over MXFP8 was small relative to the uncertainty. See <a href="inkling-2-mini-optimization-benchmarks.md">section 8</a> and the <a href="VALIDATION.md">December validation</a>.</p>
   </header>
 
   <nav aria-label="Report sections">
@@ -175,7 +175,7 @@
     </div>
 
     <div class="callout">
-      <p><strong>Choosing a tier.</strong> Use <code>inkling-2-mini-dflash2-lossless</code> when strict target fidelity is required (<strong>4/4 bitwise-identical greedy hashes</strong> vs. baseline; +5.9% coding, +6.5% sampled, +9.2% at 41K). Use <code>inkling-2-mini-dflash2-mxfp8</code> for peak greedy coding (<strong>73.40 tok/s</strong>, +31.6%, 36.9% acceptance) and 41K decode (<strong>60.11 tok/s</strong>) with 8-bit target dense/head/coda precision. Use <code>inkling-2-mini-dflash2-nvfp4</code> for lowest step latency (<strong>43.2 ms/step</strong>, −26.8%), smallest model footprint (<strong>18.2 GiB</strong>, 1.501M KV tokens), and peak sampled reasoning (<strong>75.97 tok/s</strong>, +49.2%) and concurrency (<strong>140.3 / 207.9 tok/s</strong> at 4/8 requests).</p>
+      <p>The four matching greedy hashes belong to exp2. The later tuned MoE profile now uses the name <code>tuned</code>. The NVFP4 results above led the early sweep on sampled and concurrent rates. Exp11 had a lower step estimate and memory footprint.</p>
     </div>
 
     <details>
@@ -224,7 +224,7 @@
     <h2>Profile &amp; optimizations</h2>
     <p>Inspecting the pinned vLLM runtime and microbenchmarking GB10 kernels exposed three memory-bandwidth bottlenecks beyond Humming’s NVFP4 MoE backend:</p>
     <ol class="compact">
-      <li><strong>Unquantized DFlash2 draft weights.</strong> The draft model’s 5-layer backbone (~762 MB) and shared BF16 <code>lm_head</code> (~926 MB) ran through cuBLAS BF16 on every speculative step. Because verification always runs on the untouched target model, quantizing the draft backbone (MXFP8) and a draft-only copy of <code>lm_head</code> (NVFP4) via Humming is <strong>100% lossless to target outputs</strong>. On GB10, <code>M=7</code> draft <code>lm_head</code> latency fell from <strong>4.06 ms</strong> (cuBLAS BF16) to <strong>2.11 ms</strong> (Humming MXFP8) and <strong>1.17 ms</strong> (Humming NVFP4 W4A16, <strong>3.5× faster</strong>).</li>
+      <li><strong>Draft weights.</strong> Exp2 used a quantized draft-only output head and backbone while retaining the original target arithmetic.</li>
       <li><strong>Four MXFP8 coda MoE layers still on Triton.</strong> In <code>inkling2/nvidia/moe.py</code>, <code>--moe-backend humming</code> only covered the 20 NVFP4 layers (44 visits). Layers 20–23 (native MXFP8) remained on Triton’s dequantizing kernel. Moving those four layers to Humming MXFP8 W8A16 cut single-layer latency from <strong>1.84 → 1.71 ms</strong> at <code>M=8</code> and <strong>14.62 → 7.53 ms</strong> at <code>M=2048</code> (<strong>1.94× faster prefill</strong>), while caching <code>moe_align_block_size</code> between <code>w13</code> and <code>w2</code> removed 44 redundant alignment launches per step. Re-quantizing those four coda layers to NVFP4 halves their decode weight stream further.</li>
       <li><strong>Target BF16 dense projections and output head dominate remaining decode bandwidth.</strong> Across 48 loop visits, dense BF16 attention weights (<code>qkvr</code> + <code>wo_ud</code> = 2.732 GB) plus target <code>lm_head</code> (0.926 GB) accounted for roughly two-thirds of single-request target weight reads. Online block-32 Humming <code>MXFP8 W8A16</code> halves that traffic with minimal numerical drift; <code>NVFP4 W4A16</code> with GB10 tile tuning halves it again.</li>
     </ol>
@@ -295,25 +295,26 @@
   </section>
 
   <section id="launch">
-    <h2>Profiles</h2>
-    <p>All four configurations run on a single DGX Spark via <code>serve.sh</code> (add <code>--build</code> to bake the patches into a local Docker image via <code>Dockerfile</code>, or omit it for zero-build runtime patching).</p>
+    <h2>Historical profiles</h2>
+    <p>Use <code>./serve.sh tuned</code> for the later tuned target kernels. <code>./serve.sh lossless</code> keeps stock target execution.</p>
+    <p>These historical recipes have successors that run on a single DGX Spark via <code>serve.sh</code> (add <code>--build</code> to bake the patches into a local Docker image via <code>Dockerfile</code>, or omit it for zero-build runtime patching).</p>
     <div class="grid">
       <div class="panel">
         <h3>Fastest sampled &amp; concurrency: NVFP4</h3>
         <p>Full Humming NVFP4 target dense/head/coda with GB10 tile tuning, sparse prefill graphs, and MXFP8 DFlash2 backbone (75.97 sampled, 140.3/207.9 4/8-req, 43.2 ms/step, 18.2 GiB).</p>
         <pre><code>./serve.sh nvfp4</code></pre>
-        <p class="small">Lowest step latency and smallest model footprint (1.501M KV tokens); passed math, tool, Python unittest, and 30K/94K needle checks.</p>
+        <p class="small">Exp14 had 1.501M KV tokens and passed math, tool, Python unittest, and 30K/94K needle checks.</p>
         <p class="small"><a href="../serve.sh">Launcher</a> · <a href="../mods/inkling2-perf-opt/README.md">Optimization mod</a></p>
       </div>
       <div class="panel">
-        <h3>Best greedy coding &amp; 41K decode: MXFP8</h3>
+        <h3>Phase 1 coding and 41K leader · MXFP8</h3>
         <p>Humming MXFP8 target dense/head/coda kernels, quantized DFlash2 draft, and sparse prefill graphs (73.40 coding, 60.11 @ 41K, 36.9% acceptance).</p>
         <pre><code>./serve.sh mxfp8</code></pre>
         <p class="small">Pass <code>-e INKLING2_OPT_TARGET_DENSE=mxfp8</code> to keep the target <code>lm_head</code> in BF16, or <code>-- --max-num-batched-tokens 4096</code> for peak 32K prefill (3,336 tok/s).</p>
         <p class="small"><a href="../serve.sh">Launcher</a> · <a href="../mods/inkling2-perf-opt/README.md">Optimization mod</a></p>
       </div>
       <div class="panel">
-        <h3>100% target-lossless: Quantized DFlash2</h3>
+        <h3>Draft-only quantization · exp2</h3>
         <p>Quantizes only the DFlash2 draft model (NVFP4 draft head + MXFP8 backbone) while leaving all target weights and <code>lm_head</code> untouched (59.04 coding, 51.36 @ 41K).</p>
         <pre><code>./serve.sh lossless</code></pre>
         <p class="small">4/4 bitwise-identical greedy coding hashes with the baseline DFlash2 profile.</p>
@@ -360,7 +361,7 @@
 
     <h3>Architecture &amp; remaining GB10 ceiling</h3>
     <p>Inkling 2 Mini executes 24 physical layers across 48 visits (44 native NVFP4 MoE visits, 4 native MXFP8 coda MoE visits on layers 20–23; 8 full-attention visits and 40 visits with a 1,024-token sliding window). Unquantized short-step target traffic budgets 2.732 GB of dense BF16 attention projections, 0.926 GB for <code>lm_head</code>, and 1.839 GB of routed experts, while logical BF16 KV cache requires at least 8.16 GiB per 262,144-token sequence.</p>
-    <p>With the NVFP4 tier streaming 4-bit weights across all 48 MoE visits, dense projections, and <code>lm_head</code> at <strong>~212–253 GB/s</strong> and <strong>98.9% GPU utilization</strong>, single-Spark decode now sits at GB10’s LPDDR5X physical bandwidth wall (~43 ms/step). Meaningful further speedups on one Spark require higher speculative acceptance (e.g., a draft model tuned for quantized targets or tree verification), native SM121 FP8 KV attention kernels for &gt;100K contexts, or on-disk caching of repacked Humming weights to shorten cold startup.</p>
+    <p>The 98.9% busy figure is for exp6 (MXFP8). Establishing a bandwidth ceiling for NVFP4 requires its own trace and DRAM measurements. Draft acceptance, expert reuse, and KV traffic all matter.</p>
 
     <h3>Sources</h3>
     <ul class="compact">
