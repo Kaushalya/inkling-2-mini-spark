@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Statistical benchmark suite for Inkling 2 Mini on a single DGX Spark.
 
-Runs N=5 measured repeats for every workload and computes sample mean,
-sample variance, sample std, and 95% Student-t confidence intervals.
+Runs repeated measurements for each workload (default N=5) and computes sample
+mean, sample variance, sample std, and 95% Student-t confidence intervals.
 """
 
 from __future__ import annotations
