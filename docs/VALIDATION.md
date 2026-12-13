@@ -24,7 +24,7 @@ Each row is a fresh server. Rates are medians of six measured rounds after warmu
 | k3 | 3 | 94.26 | 169.98 | 248.48 | 2.08 | 3.14 | 33.27 |
 | k7c | 7 | 111.31 | 180.92 | 286.52 | 1.84 | 4.66 | 42.78 |
 
-For seven proposals the coding acceptance rates by position were 81.7%, 70.7%, 59.8%, 52.4%, 39.0%, 34.1% and 28.0%. Even the last two positions contributed about 0.62 tokens per step. Both shorter blocks changed the PostgreSQL token hash. Each block length produced repeatable greedy hashes on these prompts.
+For seven proposals the coding acceptance rates by position were 81.7%, 70.7%, 59.8%, 52.4%, 39.0%, 34.1% and 28.0%. Even the last two positions contributed about 0.62 tokens per step. Both shorter blocks changed the PostgreSQL token hash while matching each other token-for-token on all four tasks. Each block length produced repeatable greedy hashes on these prompts. The `k7a` eight-way p95 spike (2.67 s) came from a single ~1 s stall affecting all eight requests in round 3 (2.78 s batch wall time vs. 1.71–1.92 s in the other five rounds). All 96 tokens in this coding screen fall inside reasoning (as confirmed in the [long-generation follow-up](LONG_GENERATIONS.md), which re-tested five proposals at 4,096 tokens with a thinking budget; three proposals were not tested past this short screen).
 
 Tokens per step means one anchor plus accepted tokens divided by draft steps. Speculative counters can include accepted tokens past the requested length in the final block. The step time is the sum of sequential client decode times divided by draft steps, reported only when the counts agree within that bound. This is an estimate. The server did not directly time each GPU verification or count distinct experts.
 
@@ -32,7 +32,7 @@ Tokens per step means one anchor plus accepted tokens divided by draft steps. Sp
 
 ![Mean coding and sampled decode rates for 512-token outputs](inkling-2-mini-gb10-decode.png)
 
-The adapter-only `dflash2` reference averaged 57.01 tok/s over two 512-token coding rounds. The new `lossless` profile averaged 62.41 tok/s (+9.5%). Generated token IDs matched on all eight comparisons across the same four prompts. This is limited evidence of agreement. Even a change confined to the draft can alter verification shapes and floating-point results. The former `lossless` profile is now `tuned` and has no such equivalence claim.
+The adapter-only `dflash2` reference averaged 57.01 ± 1.01 tok/s over two 512-token coding rounds (mean ± 95% Student-t CI, `df = 1`). The new `lossless` profile averaged 62.41 ± 8.50 tok/s (+9.5%; individual rounds 61.74 and 63.08 tok/s). With only two rounds (`t = 12.71`), the 95% interval overlaps the baseline, so more repeats are needed to bound the speedup tightly. Generated token IDs matched on all four greedy prompts across both repeats (four unique prompt comparisons). This is limited evidence of agreement. Even a change confined to the draft can alter verification shapes and floating-point results. The former `lossless` profile is now `tuned` and has no such equivalence claim.
 
 The draft-head comparison held the NVFP4 target, MXFP8 draft backbone and seven proposals fixed. Columns show median tokens/s over six short rounds or two 512-token rounds. The 512-token sampled test used three prompts per round at temperature 0.6.
 
@@ -42,9 +42,9 @@ The draft-head comparison held the NVFP4 target, MXFP8 draft backbone and seven 
 | head8 | MXFP8 | 108.03 | 181.31 | 265.25 | 72.72 | 78.60 |
 | k7d | NVFP4 | 111.29 | 185.75 | 284.15 | 73.30 | 76.78 |
 
-On 512-token coding, the MXFP8 head increased the estimated tokens per step from about 3.10 to 3.14, while step time rose from 42.32 to 43.36 ms versus k7c. Its two sampled rounds ranged from 74.45 to 82.75 tok/s. That spread and the eight-way slowdown make the sampled mean insufficient reason to switch. Longer completions had lower acceptance than the 96-token screen. Rates from those lengths are not interchangeable.
+On 512-token coding, the MXFP8 head increased the estimated tokens per step from about 3.10 to 3.14, while step time rose from 42.32 ms (`k7c`) and 42.48 ms (`k7d`) to 43.36 ms. On the sampled workload, `k7c-full` and `k7d-full` produced identical token hashes across all six fixed-seed requests, whereas `head8-full` diverged on all six (expected under probabilistic draft rejection sampling) and ranged from 74.45 to 82.75 tok/s across its two rounds (±52.71 tok/s 95% CI). That spread and the eight-way slowdown make the sampled mean insufficient reason to switch. Longer completions had lower acceptance than the 96-token screen. Rates from those lengths are not interchangeable.
 
-All four 512-token greedy tasks matched between the two draft heads and across repeats. All four differed from the adapter-only reference. The separate [SQL checks](../scripts/check_quality.py) exercise generated SELECT statements with natural EOS on two datasets per task. With the MXFP8 draft head and a 256-token cap, two passed and two hit the limit. The NVFP4 head with a 1,024-token cap passed all four in k7d, stopping at 163, 261, 430 and 231 tokens. Different caps prevent attributing the outcome to head precision.
+All four 512-token greedy tasks matched between the two draft heads and across repeats. All four differed from the adapter-only reference. The separate [SQL checks](../scripts/check_quality.py) exercise generated SELECT statements with natural EOS on two datasets per task. With the MXFP8 draft head and a 256-token cap, two passed (`totals` at 163 tokens and `running` at 231 tokens, matching `k7d` and `k7e` token-for-token) and two hit the limit. With a 1,024-token cap, the NVFP4 head passed all four in both `k7d` and `k7e`, stopping at 163, 261, 430 and 231 tokens with identical hashes. Different caps prevent attributing the two failures to head precision.
 
 ## Prefill and active chat latency
 
@@ -58,7 +58,7 @@ The control server scheduled up to 2,048 tokens per step. The candidate used `--
 | pf4096 | 4,096 | 3,473 | 9.66 | 20.88 | 1,165 | 1,310 | 797,268 |
 | k7e | 2,048 | 3,490 | 9.70 | 22.88 | 628 | 655 | 1,054,887 |
 
-The apparent 7.2% prefill gain over k7d disappeared against k7e. The 4,096 budget also cut KV capacity by 24% and increased chat stalls against both controls. Keep the default. A separate loader test ran between pf4096 and k7e. Short coding speed rose from 111.29 to 118.86 tok/s across the two controls, so the run order matters.
+An unexplained ~7% system-wide speedup occurred between `pf4096` and the intervening `mmap` loader test: short coding remained in the ~42.9 ms/step regime through `k7d` (111.29 tok/s, 42.82 ms) and `pf4096` (110.90 tok/s, 42.97 ms), then jumped to ~40.0 ms/step in both `mmap` (119.77 tok/s, 39.75 ms) and `k7e` (118.86 tok/s, 40.04 ms) even though loaded SM clocks were no higher. Because `pf4096` ran in the slower regime while `k7e` ran in the faster regime, comparing `pf4096` against `k7e` confounds the isolated prefill delta rather than disproving the +7.2% gain over `k7d` (and +6.3% over `k7a-legacy` at 3,267 tok/s). Even so, the 4,096 budget cut KV capacity by 24% and nearly doubled active-chat pauses against both controls regardless of regime. **Keep the 2,048 default**; an adjacent A-B-A recheck without an intervening run would be needed to isolate the pure prefill effect.
 
 ## Startup
 
@@ -72,7 +72,7 @@ The apparent 7.2% prefill gain over k7d disappeared against k7e. The 4,096 budge
 | mmap | default | 97.14 | 102.22 | 130 | 16.4 |
 | k7e | eager | 8.85 | 14.11 | 41 | 21.1 |
 
-The 89 seconds saved came mostly from loading weights. Persistent caches were enabled in both cases, so this does not isolate their contribution. Across the earlier eager trials, sampled host anonymous memory reached 38.2 GiB. The launcher leaves eager loading opt-in. Only one default-loader NVFP4 run was measured.
+The 89 seconds saved came mostly from loading weights. Persistent caches were enabled in both cases, so this does not isolate their contribution, and the OS page cache was not dropped between launches. Across the earlier eager trials, sampled host anonymous memory reached 38.2 GiB. Because the watchdog polls roughly every four seconds while eager weight loading finishes in ~8.8 seconds, each launch captures only about two samples during the spike; the 21.1 vs. 31.4 GiB spread between `k7e` and `k7d` reflects coarse sampling rather than lower peak memory. The launcher leaves eager loading opt-in. Only one default-loader NVFP4 run was measured.
 
 ## Long context and retrieval
 
@@ -84,18 +84,18 @@ The initial 131,072- and 261,888-token requests also used the entire 256-token o
 
 The fresh-server checks below used the same uncached templated inputs for both KV formats, with the NVFP4 target and seven proposals. Times are in seconds. Decode includes reasoning and excludes time to first token. These are individual observations with variable response lengths.
 
-| Input | KV | Output tokens | Labels | First token (s) | Decode (tok/s) | Total (s) |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 40,960 A | BF16 | 631 | 3/3 | 12.83 | 66.68 | 22.28 |
-| 40,960 A | FP8 | 549 | 3/3 | 13.72 | 71.97 | 21.34 |
-| 40,960 B | BF16 | 520 | 3/3 | 12.85 | 62.04 | 21.21 |
-| 40,960 B | FP8 | 557 | 3/3 | 13.74 | 71.64 | 21.50 |
-| 131,072 | BF16 | 476 | 3/3 | 54.83 | 49.36 | 64.46 |
-| 131,072 | FP8 | 620 | 3/3 | 58.13 | 59.02 | 68.62 |
-| 261,120 | BF16 | 525 | 3/3 | 149.07 | 37.73 | 162.97 |
-| 261,120 | FP8 | 723 | 3/3 | 159.65 | 53.36 | 173.18 |
+| Input | KV | Output tokens | Labels | First token (s) | Decode (tok/s) | Tokens per step | Step (ms) | Total (s) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 40,960 A | BF16 | 631 | 3/3 | 12.83 | 66.68 | 3.24 | 48.45 | 22.28 |
+| 40,960 A | FP8 | 549 | 3/3 | 13.72 | 71.97 | 3.35 | 46.43 | 21.34 |
+| 40,960 B | BF16 | 520 | 3/3 | 12.85 | 62.04 | 3.06 | 49.21 | 21.21 |
+| 40,960 B | FP8 | 557 | 3/3 | 13.74 | 71.64 | 3.34 | 46.47 | 21.50 |
+| 131,072 | BF16 | 476 | 3/3 | 54.83 | 49.36 | 3.09 | 62.48 | 64.46 |
+| 131,072 | FP8 | 620 | 3/3 | 58.13 | 59.02 | 3.13 | 52.97 | 68.62 |
+| 261,120 | BF16 | 525 | 3/3 | 149.07 | 37.73 | 3.09 | 81.70 | 162.97 |
+| 261,120 | FP8 | 723 | 3/3 | 159.65 | 53.36 | 3.35 | 62.64 | 173.18 |
 
-FP8 KV (`-- --kv-cache-dtype fp8`) increased reported capacity from 1,053,181 to 1,662,872 tokens (+58%). At 261,120 input tokens it decoded 41% faster, but added 10.58 seconds to first token. At those rates an equal-length answer would need about 1,363 decode tokens to offset that extra prefill time, more than the 1,024 tokens left in this request. The actual FP8 response was also longer. All four token hashes changed. Both formats retrieved all 12 labels.
+FP8 KV (`-- --kv-cache-dtype fp8`) increased reported capacity from 1,053,181 to 1,662,872 tokens (+58%). At 261,120 input tokens it decoded 41.5% faster overall, combining a 30.4% step-time speedup (81.70 to 62.64 ms) with 8.2% higher draft acceptance (3.09 to 3.35 tokens per step) on a different output trajectory; similarly, at 40,960 B, step time improved 5.9% while decode rate rose 15.5% because acceptance rose 9.0%. FP8 also added 10.58 seconds (+7.1%) to first token at 261,120 tokens (the cause—such as KV quantization overhead or attention kernel selection during prefill—was not isolated). At the observed 261,120-token rates an equal-length answer would need about 1,362 decode tokens to offset that extra prefill time, more than the 1,024 tokens left in this request. The actual FP8 response was also longer. All four token hashes changed, and even on the same BF16 KV format the fresh `k7f` 40,960-token prompts completed at 631 and 520 tokens versus 501 and 536 in the potentially prefix-cached `replay` follow-ups, showing greedy sensitivity at long context. Both formats retrieved all 12 labels.
 
 **Keep BF16 KV for general use.** FP8 is worth testing for high cache occupancy or repeated long decodes on cached prefixes. This comparison used one server per format and a single request at each of the two longest lengths. A concurrent near-full-context soak and a matched fixed-length decode comparison remain open. No configuration has been qualified for a specific number of full-length concurrent users.
 
