@@ -69,6 +69,8 @@ docker build -t inkling-2-mini-spark:latest .
 
 ### December 2026 benchmarks
 
+**Draft length.** Seven proposals remain the default. In the [extended DFlash2 sweep](docs/DRAFT_LENGTHS.md), eight proposals came close to seven, while eleven and fifteen were slower and each failed one SQL check.
+
 **Long coding requests.** With NVFP4 and seven DFlash2 proposals, a per-request `thinking_token_budget` of 512 produced visible code on 6/6 tasks within 4,096 tokens, up from 2/6. Three still hit the limit. The budget changes answers and remains opt-in. See the [long-generation measurements and request settings](docs/LONG_GENERATIONS.md).
 
 ![512-token coding and sampled decode throughput on the DGX Spark](docs/inkling-2-mini-gb10-decode.png)
