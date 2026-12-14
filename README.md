@@ -63,39 +63,52 @@ docker build -t inkling-2-mini-spark:latest .
 
 > **Hugging Face cache & auth:** `./serve.sh` mounts `${HF_HOME:-$HOME/.cache/huggingface}` into `/root/.cache/huggingface` and forwards `HF_TOKEN` if set in your environment.
 
-## Optimization Profiles
+## Optimization Profiles & Benchmarks
 
-**Profile migration.** Use `tuned` to reproduce the previous `lossless` settings. It retains target weight precision but changes the coda activation math. The new `lossless` profile leaves the target path unchanged and quantizes only the draft. Verify output agreement on your workload. Rebuild older pre-patched images before switching profiles.
+**Recommended default:** `./serve.sh nvfp4` (7 DFlash2 proposals, 2,048 batched-token budget, BF16 KV cache). For faster restarts on hosts with spare RAM, opt into `--safetensors-load-strategy eager` with `--cache-dir`; for interactive long coding requests, consider a per-request `thinking_token_budget` of 512.
 
-### December 2026 benchmarks
+> **Profile migration:** Use `tuned` to reproduce the earlier `lossless` settings (native target weights with modified coda activation math and GB10-tuned MoE schedules). The current `lossless` profile leaves the target path untouched and quantizes only the draft. Rebuild older pre-patched images before switching profiles, and verify output agreement on your workload.
 
-**Draft length.** Seven proposals remain the default. In the [extended DFlash2 sweep](docs/DRAFT_LENGTHS.md), eight proposals came close to seven, while eleven and fifteen were slower and each failed one SQL check.
+### Summary of November & December 2026 Experiments
 
-**Long coding requests.** With NVFP4 and seven DFlash2 proposals, a per-request `thinking_token_budget` of 512 produced visible code on 6/6 tasks within 4,096 tokens, up from 2/6. Three still hit the limit. The budget changes answers and remains opt-in. See the [long-generation measurements and request settings](docs/LONG_GENERATIONS.md).
+Two benchmark campaigns on a single NVIDIA DGX Spark (GB10, SM 12.1, 119 GiB unified memory, 262K max context) established the profiles and runtime defaults:
 
-![512-token coding and sampled decode throughput on the DGX Spark](docs/inkling-2-mini-gb10-decode.png)
+1. **November 2026 — Profile discovery and kernel tuning:** A 17-configuration sweep, a 12-iteration MXFP8 CUDA kernel profile (43.9 ms/step, 98.9% GPU busy), and standalone GB10 microbenchmarks identified the `lossless`, `tuned`, `mxfp8`, and `nvfp4` profiles and tuned Humming W4A4/MXFP8 MoE and DFlash2 schedules. A 5-repeat sweep (`n = 5`, mean ± 95% CI) showed steady progression from the unoptimized `dflash2` baseline (`56.5 tok/s` coding, `59.8 ms/step`) to `tuned` (`64.7 tok/s`), `mxfp8` (`73.4 tok/s`), and `nvfp4` (`74.3 tok/s` coding, `76.1 tok/s` sampled, `194.4 tok/s` 8-way, `60.3 tok/s` at 41K context, `41.7 ms/step`, and `17.58 GiB` model footprint).
+2. **December 2026 — Validation, serving knobs, long generations, and NVFP4 profiling:** Re-tested on the same pinned image and weights with a newer driver (`580.196.07`), `--gpu-memory-utilization 0.60`, `--max-num-seqs 8`, deterministic inputs, corrected stream-boundary timing, and archived JSON results. Because the driver, memory budget, and timing harness changed, raw numbers from November and December should be read within their own campaign rather than compared directly.
 
-See the [December validation report](docs/VALIDATION.md) for the [short-output and concurrency](docs/VALIDATION.md#draft-length), [prefill](docs/VALIDATION.md#prefill-and-active-chat-latency), [startup](docs/VALIDATION.md#startup) and [long-context](docs/VALIDATION.md#long-context-and-retrieval) charts.
+Key findings across the December validation and follow-ups:
 
-### November 2026 benchmarks
+- **No regression vs. November mods:** Under the corrected harness, current mods matched commit `3260005` within noise (`70.97 ± 0.27` vs. `71.14 ± 0.26 tok/s` on 512-token coding with 24/24 identical greedy outputs; `121.9` vs. `122.8` at 4-req; `186.1` vs. `187.4` at 8-req).
+- **Draft-only `lossless` vs. draft head precision:** Quantizing only the draft (`lossless`) averaged `62.41 ± 8.50 tok/s` vs. `57.01 ± 1.01 tok/s` for `dflash2` over two 512-token coding rounds (+9.5%, overlapping CI at `n = 2`) with 4/4 greedy token matches. December only ran the coding check for `lossless`; in the November sweep (`exp2_dflash2_quant`), draft-only quantization also lifted sampled decode (+6.5%, `50.9 → 54.2 tok/s`), 4-req concurrency (+6.3%, `107.9 → 114.7 tok/s`), and 41K decode (+9.2%, `47.0 → 51.4 tok/s`), while leaving 8-req concurrency and 32K prefill essentially unchanged. Keeping the NVFP4 draft head beat MXFP8 (`head8`) on 8-way concurrency (`284–287` vs. `265 tok/s`) with tighter sampled variance.
+- **Keep 7 DFlash2 proposals:** Shorter blocks (`k = 3, 5`) cut step latency (`33.3–38.5 ms` vs. `42.4–42.8 ms`) but lost too many accepted tokens per step. Longer blocks (`k = 8, 11, 15`) on 4,096-token budgeted coding never beat the `k = 7` controls (`115.4` / `112.3 tok/s`): `k = 8` was close (`111.7 tok/s`), while `k = 11` (`105.3 tok/s`) and `k = 15` (`91.0 tok/s`, 0.7% acceptance at position 15) slowed down, triggered repetition flags, and each failed 1/4 SQL checks.
+- **Long coding generations (`thinking_token_budget`):** On 4,096-token coding tasks, the unbudgeted model was still reasoning past token 512 on all four original prompts and emitted visible code on only 2/6 tasks. Opting into a per-request `thinking_token_budget` of `512` produced visible code on **6/6** tasks (median `7.6 s` to first answer, `3/6` natural stops, `4/4` SQL passes vs. `3/4` unbudgeted) and saved `22.3 s` (38.5%) on an 8,192-token Python task. Because it changes answers, it remains opt-in.
+- **Serving & long-context knobs:** Eager loading with persistent caches cut `/health` readiness from **130 s to 41 s** (weight load `97.1 s → 8.8 s`) at higher transient host RAM (sampled up to `38.2 GiB`). Raising `--max-num-batched-tokens` to `4096` cut KV capacity 24% and nearly doubled active-chat pauses (`628–674 ms → 1,165 ms` p95), so `2048` remains the default. FP8 KV cache expanded capacity +58% (`1.05M → 1.66M` tokens) and sped up 261K decode by +41.5% (`37.7 → 53.4 tok/s`, 12/12 labels retrieved across 40K–261K), but added +7.1% (`+10.6 s`) to 261K TTFT and altered output hashes; BF16 KV remains the general default.
+- **NVFP4 kernel bottleneck:** A 12-step NVFP4 GPU trace (`44.06 ms/step`, 98.9% GPU busy) showed expert GEMMs account for **65.4%** of step time (`28.80 ms/step`: W4A4 `w13` `17.47 ms`, `w2` `8.58 ms`, W4A16 coda `2.75 ms`), making small-batch `w13` tile tuning the primary remaining optimization target.
 
-The chart and table below describe the **historical five-run sweep** before the harness corrections. The older DSpark observations have no five-run intervals.
+![512-token coding and sampled decode throughput on the DGX Spark (December validation)](docs/inkling-2-mini-gb10-decode.png)
 
-![Inkling 2 Mini single-DGX-Spark TPS comparison across major experiments](docs/inkling-2-mini-tps-comparison.png)
+#### Historical November 5-Run Profile Comparison
 
-Controlled single-DGX-Spark measurements (**mean ± 95% CI, `n=5` runs per benchmark**, GB10 SM 12.1, 119 GiB unified memory, 262K max context):
+Controlled single-DGX-Spark sweep before the December harness corrections (**mean ± 95% CI, `n = 5` runs per benchmark**, `--gpu-memory-utilization 0.80`; older `dspark` observations have no 5-run intervals):
+
+![Inkling 2 Mini single-DGX-Spark TPS comparison across major November experiments](docs/inkling-2-mini-tps-comparison.png)
 
 | Profile | Precision | Coding (tok/s) | Mean Step | Sampled (tok/s) | 4-req (tok/s) | 8-req (tok/s) | Prefill 32K (tok/s) | Decode 41K (tok/s) | Notes |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `dspark` | Native weights | ~36.1 | — | — | 74.7 | — | — | — | Stock bundled DSpark speculator (no mods); pair with `nvfp4`/`mxfp8` via `--speculator dspark` |
 | `dflash2` | Native weights | 56.5 ± 0.4 | 59.8 ms | 51.9 ± 1.8 | 96.9 ± 7.7 | 156.3 ± 2.8 | 2,749 ± 203 | 44.4 ± 1.8 | Unoptimized pinned DFlash2 baseline |
-| `tuned` | Native weights | 64.7 ± 0.9 | 52.8 ms | 61.3 ± 3.1 | 105.7 ± 8.0 | 168.4 ± 3.8 | 3,261 ± 39 | 49.9 ± 2.3 | **Zero extra target quantization** + GB10-tuned Humming W4A4/MXFP8 MoE & DFlash2 kernels |
+| `tuned` | Native weights | 64.7 ± 0.9 | 52.8 ms | 61.3 ± 3.1 | 105.7 ± 8.0 | 168.4 ± 3.8 | 3,261 ± 39 | 49.9 ± 2.3 | Native target weights + GB10-tuned Humming W4A4/MXFP8 MoE & DFlash2 kernels (former `lossless`) |
 | `mxfp8` | Quantized | 73.4 ± 0.7 | 46.6 ms | 71.4 ± 4.2 | 119.8 ± 2.9 | 177.4 ± 12.9 | 3,222 ± 29 | 54.0 ± 2.8 | 8-bit target dense/head/coda + GB10-tuned Humming kernels |
-| `nvfp4` | Quantized | **74.3 ± 2.0** | **41.7 ms** | **76.1 ± 3.0** | **133.0 ± 9.2** | **194.4 ± 8.6** | **3,283 ± 20** | **60.3 ± 1.3** | Highest observed means. Coding is close to MXFP8. Smallest measured footprint (17.58 GiB, 1.508M KV tok) |
+| `nvfp4` | Quantized | **74.3 ± 2.0** | **41.7 ms** | **76.1 ± 3.0** | **133.0 ± 9.2** | **194.4 ± 8.6** | **3,283 ± 20** | **60.3 ± 1.3** | Highest observed means; smallest measured footprint (17.58 GiB, 1.508M KV tok) |
 
-See the full benchmark sweep, kernel profile, and quality verification results in:
-- [docs/inkling-2-mini-optimization-benchmarks.md](docs/inkling-2-mini-optimization-benchmarks.md)
-- [docs/inkling-2-mini-spark-findings.html](docs/inkling-2-mini-spark-findings.html)
+### Detailed Reports & Archived Runs
+
+| Topic | Report & Key Sections | Raw Archive |
+| --- | --- | --- |
+| **November profile sweep & MXFP8 kernel profile** | [Optimization Benchmarks](docs/inkling-2-mini-optimization-benchmarks.md) ([17-config sweep](docs/inkling-2-mini-optimization-benchmarks.md#1-end-to-end-controlled-benchmark-sweep-17-configurations), [MXFP8 CUDA trace](docs/inkling-2-mini-optimization-benchmarks.md#2-12-iteration-pytorchcuda-kernel-profile-exp6_mxfp8_all), [quality checks](docs/inkling-2-mini-optimization-benchmarks.md#5-quality--functional-verification), [5-run CI sweep](docs/inkling-2-mini-optimization-benchmarks.md#8-gb10-humming-kernel-tuning-ab-sweep-zero-extra-target-quantization)) · [Interactive HTML Report](docs/inkling-2-mini-spark-findings.html) | — *(summary in report)* |
+| **December GB10 validation** | [Validation Report](docs/VALIDATION.md) ([short draft-length & concurrency](docs/VALIDATION.md#draft-length), [draft-only & draft head](docs/VALIDATION.md#draft-only-profile-and-draft-head), [prefill & chat latency](docs/VALIDATION.md#prefill-and-active-chat-latency), [startup](docs/VALIDATION.md#startup), [long-context BF16 vs. FP8 KV](docs/VALIDATION.md#long-context-and-retrieval)) | [`2026-12-12-gb10.json.gz`](docs/results/2026-12-12-gb10.json.gz) |
+| **Long coding generations & NVFP4 GPU trace** | [Long Generations Report](docs/LONG_GENERATIONS.md) ([request settings](docs/LONG_GENERATIONS.md#request-settings), [answer timing & 8K comparison](docs/LONG_GENERATIONS.md#what-the-user-sees), [acceptance windows](docs/LONG_GENERATIONS.md#where-the-speed-changes), [matched mod check](docs/LONG_GENERATIONS.md#matched-comparison-with-the-previous-code), [NVFP4 GPU profile](docs/LONG_GENERATIONS.md#gpu-profile)) | [`2026-12-12-long-generation.json.gz`](docs/results/2026-12-12-long-generation.json.gz)<br>[`2026-12-12-nvfp4-kernels.json.gz`](docs/results/2026-12-12-nvfp4-kernels.json.gz) |
+| **Extended DFlash2 draft lengths (7–15 proposals)** | [Draft Lengths Report](docs/DRAFT_LENGTHS.md) ([long-generation speed](docs/DRAFT_LENGTHS.md#matched-long-generation-results), [per-position acceptance](docs/DRAFT_LENGTHS.md#did-the-extra-positions-work), [SQL & output checks](docs/DRAFT_LENGTHS.md#output-checks)) | [`2026-12-13-draft-lengths.json.gz`](docs/results/2026-12-13-draft-lengths.json.gz) |
 
 ## Reproducing a comparison
 
@@ -134,11 +147,13 @@ Use `--no-warmup` for a single context-capacity check, for example `--runs 1 --n
 │   ├── inkling2-dflash2/                         # DFlash2 adapter for Inkling 2 Mini loop captures
 │   └── inkling2-perf-opt/                        # Env-configurable Humming SM12x quantization & tuning
 ├── docs/
-│   ├── VALIDATION.md                             # Current GB10 validation and archived measurements
-│   ├── LONG_GENERATIONS.md                      # Answer timing, draft acceptance and GPU profile
-│   ├── inkling-2-mini-tps-comparison.png         # TPS progression chart across major experiments
-│   ├── inkling-2-mini-optimization-benchmarks.md # Full 17-config sweep & CUDA kernel profile
-│   └── inkling-2-mini-spark-findings.html        # Interactive HTML benchmark report
+│   ├── VALIDATION.md                             # December GB10 validation and serving-knob checks
+│   ├── LONG_GENERATIONS.md                       # 4K/8K coding timing, draft acceptance, and NVFP4 GPU profile
+│   ├── DRAFT_LENGTHS.md                          # Extended DFlash2 sweep (7–15 proposals)
+│   ├── inkling-2-mini-optimization-benchmarks.md # November 17-config sweep, 5-run CI & MXFP8 kernel profile
+│   ├── inkling-2-mini-spark-findings.html        # Interactive HTML benchmark report
+│   ├── inkling-2-mini-tps-comparison.png         # November TPS progression chart across major experiments
+│   └── results/                                  # Archived December JSON.gz benchmark & kernel trace runs
 ├── scripts/
 │   ├── bench_5x.py                               # Streaming statistical benchmark suite
 │   ├── bench_generation.py                       # Natural stops and 128-token decode windows
