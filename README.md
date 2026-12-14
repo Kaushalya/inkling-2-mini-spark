@@ -84,6 +84,7 @@ Key findings across the December validation and follow-ups:
 - **Long coding generations (`thinking_token_budget`):** On 4,096-token coding tasks, the unbudgeted model was still reasoning past token 512 on all four original prompts and emitted visible code on only 2/6 tasks. Opting into a per-request `thinking_token_budget` of `512` produced visible code on **6/6** tasks (median `7.6 s` to first answer, `3/6` natural stops, `4/4` SQL passes vs. `3/4` unbudgeted) and saved `22.3 s` (38.5%) on an 8,192-token Python task. Because it changes answers, it remains opt-in.
 - **Serving & long-context knobs:** Eager loading with persistent caches cut `/health` readiness from **130 s to 41 s** (weight load `97.1 s → 8.8 s`) at higher transient host RAM (sampled up to `38.2 GiB`). Raising `--max-num-batched-tokens` to `4096` cut KV capacity 24% and nearly doubled active-chat pauses (`628–674 ms → 1,165 ms` p95), so `2048` remains the default. FP8 KV cache expanded capacity +58% (`1.05M → 1.66M` tokens) and sped up 261K decode by +41.5% (`37.7 → 53.4 tok/s`, 12/12 labels retrieved across 40K–261K), but added +7.1% (`+10.6 s`) to 261K TTFT and altered output hashes; BF16 KV remains the general default.
 - **NVFP4 kernel bottleneck:** A 12-step NVFP4 GPU trace (`44.06 ms/step`, 98.9% GPU busy) showed expert GEMMs account for **65.4%** of step time (`28.80 ms/step`: W4A4 `w13` `17.47 ms`, `w2` `8.58 ms`, W4A16 coda `2.75 ms`), making small-batch `w13` tile tuning the primary remaining optimization target.
+- **Accuracy & distribution drift vs. `lossless`:** Across 2,683 tasks (`HumanEval+`, `MBPP+`, `CRUXEval-O/I`, `IFEval`; `temperature=0`, `reasoning_effort=none`, `thinking_budget=128`) and 6,300 teacher-forced KL token positions, `tuned` matched/edged `lossless` (`78.70%` vs. `78.00%` macro, `KL = 0.00029`, `99.56%` top-1 agreement) and `mxfp8` stayed accuracy-neutral (`78.02%` macro, `+0.02 pp`, `KL = 0.00928`, `+0.057%` PPL, all McNemar `p >= 0.29`). `nvfp4` delivered the highest eval throughput (`406.6 tok/s`, `+13.9%`) with `-0.45 pp` macro overall (`KL = 0.01847`, `+0.925%` PPL), remaining flat on `MBPP+`, `CRUXEval-O/I`, and `IFEval` while showing a statistically significant `-3.66 pp` drop on `HumanEval+` (6 regressions, 0 improvements, McNemar `p = 0.0313`).
 
 ![512-token coding and sampled decode throughput on the DGX Spark (December validation)](docs/inkling-2-mini-gb10-decode.png)
 
@@ -101,6 +102,19 @@ Controlled single-DGX-Spark sweep before the December harness corrections (**mea
 | `mxfp8` | Quantized | 73.4 ± 0.7 | 46.6 ms | 71.4 ± 4.2 | 119.8 ± 2.9 | 177.4 ± 12.9 | 3,222 ± 29 | 54.0 ± 2.8 | 8-bit target dense/head/coda + GB10-tuned Humming kernels |
 | `nvfp4` | Quantized | **74.3 ± 2.0** | **41.7 ms** | **76.1 ± 3.0** | **133.0 ± 9.2** | **194.4 ± 8.6** | **3,283 ± 20** | **60.3 ± 1.3** | Highest observed means; smallest measured footprint (17.58 GiB, 1.508M KV tok) |
 
+#### Accuracy & Distribution-Drift Comparison (December 2026)
+
+Controlled comparison against `lossless` across all 2,683 tasks in the starter accuracy suite (`temperature=0`, `reasoning_effort=none`, `thinking_budget=128`, `--max-num-seqs 16`, concurrency 16) plus teacher-forced top-20 prompt logprobs over 6,300 token positions (64 multi-domain probes). See the [Accuracy & Distribution-Drift Report](docs/ACCURACY.md) for Wilson 95% CIs, paired flip tables, and exact McNemar p-values.
+
+| Profile | HumanEval+ (164) | MBPP+ (378) | CRUXEval-O (800) | CRUXEval-I (800) | IFEval Strict (541) | Macro Avg (Δ) | Mean KL | Top-1 Agree | ΔPPL % | Agg Eval tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `lossless` | 89.02% | 75.93% | 72.00% | 70.62% | 82.44% | 78.00% (base) | 0 | 100% | 0% | 356.9 |
+| `tuned` | **89.63%** | 75.93% | **73.88%** | **71.62%** | 82.44% | **78.70%** (+0.70 pp) | 0.00029 | 99.56% | +0.033% | 367.3 (+2.9%) |
+| `mxfp8` | 86.59% | **76.72%** | 72.12% | 71.12% | **83.55%** | 78.02% (+0.02 pp) | 0.00928 | 97.16% | +0.057% | 381.8 (+7.0%) |
+| `nvfp4` | 85.37%\* | 75.93% | 73.12% | 70.38% | 82.99% | 77.56% (-0.45 pp) | 0.01847 | 95.84% | +0.925% | **406.6** (+13.9%) |
+
+\* *`nvfp4` on `HumanEval+` (`-3.66 pp`, 6 regressions / 0 improvements, exact McNemar `p = 0.0313`) is the only statistically significant (`p < 0.05`) single-benchmark accuracy drop vs. `lossless`. If strict coding-precision parity matters more than peak NVFP4 speed, prefer `mxfp8` or `tuned`.*
+
 ### Detailed Reports & Archived Runs
 
 | Topic | Report & Key Sections | Raw Archive |
@@ -109,6 +123,7 @@ Controlled single-DGX-Spark sweep before the December harness corrections (**mea
 | **December GB10 validation** | [Validation Report](docs/VALIDATION.md) ([short draft-length & concurrency](docs/VALIDATION.md#draft-length), [draft-only & draft head](docs/VALIDATION.md#draft-only-profile-and-draft-head), [prefill & chat latency](docs/VALIDATION.md#prefill-and-active-chat-latency), [startup](docs/VALIDATION.md#startup), [long-context BF16 vs. FP8 KV](docs/VALIDATION.md#long-context-and-retrieval)) | [`2026-12-12-gb10.json.gz`](docs/results/2026-12-12-gb10.json.gz) |
 | **Long coding generations & NVFP4 GPU trace** | [Long Generations Report](docs/LONG_GENERATIONS.md) ([request settings](docs/LONG_GENERATIONS.md#request-settings), [answer timing & 8K comparison](docs/LONG_GENERATIONS.md#what-the-user-sees), [acceptance windows](docs/LONG_GENERATIONS.md#where-the-speed-changes), [matched mod check](docs/LONG_GENERATIONS.md#matched-comparison-with-the-previous-code), [NVFP4 GPU profile](docs/LONG_GENERATIONS.md#gpu-profile)) | [`2026-12-12-long-generation.json.gz`](docs/results/2026-12-12-long-generation.json.gz)<br>[`2026-12-12-nvfp4-kernels.json.gz`](docs/results/2026-12-12-nvfp4-kernels.json.gz) |
 | **Extended DFlash2 draft lengths (7–15 proposals)** | [Draft Lengths Report](docs/DRAFT_LENGTHS.md) ([long-generation speed](docs/DRAFT_LENGTHS.md#matched-long-generation-results), [per-position acceptance](docs/DRAFT_LENGTHS.md#did-the-extra-positions-work), [SQL & output checks](docs/DRAFT_LENGTHS.md#output-checks)) | [`2026-12-13-draft-lengths.json.gz`](docs/results/2026-12-13-draft-lengths.json.gz) |
+| **Accuracy & distribution drift (`lossless` vs. quantized)** | [Accuracy & Distribution-Drift Report](docs/ACCURACY.md) ([benchmark accuracy](docs/ACCURACY.md#1-benchmark-accuracy-vs-baseline), [paired flips & McNemar](docs/ACCURACY.md#2-paired-flips--exact-mcnemar-significance), [KL/JSD/PPL drift](docs/ACCURACY.md#3-teacher-forced-distribution-drift-vs-baseline-kl--jsd--top-k--ppl), [eval throughput](docs/ACCURACY.md#4-output-length-truncation--eval-throughput)) | [`2026-12-14-accuracy-budget128.json.gz`](docs/results/2026-12-14-accuracy-budget128.json.gz) |
 
 ## Reproducing a comparison
 
@@ -137,32 +152,57 @@ python3 scripts/summarize_runs.py docs/results/2026-12-12-gb10.json.gz
 
 Use `--no-warmup` for a single context-capacity check, for example `--runs 1 --no-warmup --workloads long --long-tokens 261120 --long-output-tokens 1024`. This reserves the full 262,144-token context. Use distinct seeds when repeating long tests on the same server to avoid prefix-cache hits.
 
+### Reproducing the Accuracy & KL-Divergence Sweep
+
+Install the `uv`-managed evaluation environment (`evalplus`, `datasets`, `instruction-following-eval`) and run the sequential profile sweep across `lossless`, `tuned`, `mxfp8`, and `nvfp4`:
+
+```bash
+uv sync
+./scripts/run_eval_sweep.sh --out-root eval_results/budget128 lossless tuned mxfp8 nvfp4
+```
+
+To compare already-collected runs or evaluate against a running server manually:
+
+```bash
+uv run python -m scripts.eval_accuracy --label nvfp4 --out-dir eval_results/budget128/nvfp4 \
+    --reasoning-effort none --thinking-budget 128 --concurrency 16
+python3 -m scripts.compare_eval --baseline eval_results/budget128/lossless \
+    --candidates eval_results/budget128/tuned eval_results/budget128/mxfp8 eval_results/budget128/nvfp4
+```
+
 ## Repository Layout
 
 ```text
 .
 ├── Dockerfile                                    # Optional pre-patched image on top of pinned vLLM
+├── pyproject.toml                                # uv-managed environment for accuracy & KL evals
 ├── serve.sh                                      # Single-Spark launcher with profile presets
 ├── mods/
 │   ├── inkling2-dflash2/                         # DFlash2 adapter for Inkling 2 Mini loop captures
 │   └── inkling2-perf-opt/                        # Env-configurable Humming SM12x quantization & tuning
 ├── docs/
+│   ├── ACCURACY.md                               # HumanEval+/MBPP+/CRUXEval/IFEval accuracy & KL drift report
 │   ├── VALIDATION.md                             # December GB10 validation and serving-knob checks
 │   ├── LONG_GENERATIONS.md                       # 4K/8K coding timing, draft acceptance, and NVFP4 GPU profile
 │   ├── DRAFT_LENGTHS.md                          # Extended DFlash2 sweep (7–15 proposals)
 │   ├── inkling-2-mini-optimization-benchmarks.md # November 17-config sweep, 5-run CI & MXFP8 kernel profile
 │   ├── inkling-2-mini-spark-findings.html        # Interactive HTML benchmark report
 │   ├── inkling-2-mini-tps-comparison.png         # November TPS progression chart across major experiments
-│   └── results/                                  # Archived December JSON.gz benchmark & kernel trace runs
+│   └── results/                                  # Archived December JSON.gz benchmark, accuracy & kernel trace runs
 ├── scripts/
 │   ├── bench_5x.py                               # Streaming statistical benchmark suite
 │   ├── bench_generation.py                       # Natural stops and 128-token decode windows
 │   ├── check_quality.py                          # EOS-enabled SQL task checks
+│   ├── eval_accuracy.py                          # HumanEval+, MBPP+, CRUXEval-O/I, IFEval & KL probe runner
+│   ├── eval_metrics.py                           # Pure-stdlib Wilson CI, exact McNemar, KL/JSD & graders
+│   ├── compare_eval.py                           # Markdown & JSON accuracy/drift comparator across profiles
+│   ├── run_eval_sweep.sh                         # Sequential serve.sh profile sweep & report orchestrator
 │   ├── summarize_profile.py                      # CUDA kernel time with overlap accounted for
 │   ├── summarize_runs.py                         # Markdown timing tables from JSON or JSON.gz
 │   └── plot_benchmarks.py                        # Historical and current charts from recorded benchmarks
 └── tests/
     ├── test_bench.py                             # Benchmark timing, metrics and quality gates
+    ├── test_eval.py                              # Accuracy stats, KL/JSD, CRUXEval grader & report tests
     ├── test_generation.py                        # Acceptance windows and visible-answer timing
     ├── test_results.py                           # Archive integrity and summary calculations
     ├── test_quality.py                           # SQL fixture and permission checks
