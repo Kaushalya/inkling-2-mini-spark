@@ -7,6 +7,7 @@ December 18, 2026 · Single NVIDIA DGX Spark (GB10, SM 12.1, aarch64, 119 GiB un
 - **Coding accuracy (2,142 tasks, low/budgeted reasoning):** `NemoChonk-Nano` (`reasoning_effort=low`) achieves a **91.61%** 4-task coding macro average across `HumanEval+`, `MBPP+`, `CRUXEval-O`, and `CRUXEval-I` — **+13.84 to +15.41 pp** ahead of every `Inkling-2-Mini` profile (`76.20%–77.77%`), with statistically significant gains on every single benchmark (`p <= 0.021`) and **+21.9 to +26.8 pp** leads on `CRUXEval-O/I`.
 - **Default-reasoning `HumanEval+` (164 tasks, `max_tokens=16384`):** `NemoChonk-Nano` (`reasoning_effort=high`) reaches **98.17%** base / **93.29%** plus (`153/164`) using **half as many tokens** (`964.1` vs. `1,853–1,990` mean tokens) and **5× fewer truncations** (`2` vs. `9–10`) than `Inkling-2-Mini` (`89.02%–90.24%` plus). Even at `reasoning_effort=low` (`2,048`-token cap), `NemoChonk-Nano` reaches **93.90%** plus (`154/164`) in **340.3 s** — beating full-reasoning `Inkling-2-Mini` in **1.9× less wall time** and **5.2× fewer tokens**.
 - **Raw throughput & memory trade-off on GB10:** At matched output lengths (~190 tokens/task across 2,142 tasks), `Inkling-2-Mini (nvfp4)` runs **2.66× faster** in aggregate decode throughput (`486.5` vs. `182.8 tok/s`) and uses **~3.4× less weight memory** (`17.58 GiB` vs. `~60 GiB`).
+- **MXFP8 vs. BF16 MoE activations on GB10:** Enabling Humming MXFP8 MoE activations (`--quantization-config '{"moe":{"activation":"mxfp8"}}'`) works with zero rebuild (`HummingIndexedExperts [w=float4e2m1, a=float8e4m3]`), but gives only **+4.0%** batched `HumanEval+` throughput (`177.6` vs. `170.8 tok/s`, flat single-stream) because GB10 decode is weight-bandwidth bound, while costing `-2.44 pp` on `HumanEval+` (`91.46%` vs. `93.90%`, `p = 0.125`) and `-11%` KV cache capacity. Default BF16 activations remain preferable on GB10.
 
 ---
 
@@ -126,15 +127,49 @@ Matches [`ACCURACY.md` Section 5](ACCURACY.md#5-humaneval-follow-up-default-reas
 
 ---
 
-## 5. Key Takeaways for DGX Spark (GB10)
+## 5. MXFP8 vs. BF16 MoE Activations on GB10
 
-1. **Substantially higher coding intelligence:** `NemoChonk-Nano` (`95.2B` total / `6.7B` active) outperforms `Inkling-2-Mini` across every coding benchmark, jumping from `~77%` to **`91.61%`** coding macro average, driven especially by code execution/tracing (`CRUXEval-O`: `95.00%`, `CRUXEval-I`: `97.12%`) and near-saturated base `HumanEval` (`98.17%`).
-2. **More disciplined reasoning length:** On `HumanEval+`, `NemoChonk low` achieves the highest overall `HumanEval+` score (`93.90%`) in **340.3 s** — **1.9× faster wall-clock time** than `Inkling nvfp4` default reasoning (`648.3 s` for `89.63%`) because it uses `5.2×` fewer tokens (`354` vs. `1,853`). Even at `high`, NemoChonk uses half as many tokens and truncates `5×` less often.
-3. **Speed & memory bottleneck on GB10:** At equal token budgets, `Inkling-2-Mini (nvfp4)` is **2.66× faster** (`486.5` vs. `182.8 tok/s` at concurrency 16; `~74 tok/s` vs. `~28–34 tok/s` single-stream) and leaves far more unified memory headroom (`~17.6 GiB` weights vs. `~60 GiB` weights / `107 GiB` total RSS). NemoChonk's GB10 throughput is currently held back both by unified-memory bandwidth on 6.7B active parameters and by running BF16-activation Humming MoE + Triton sparse-MQA fallbacks (Mistral's fastest MXFP8-activation and FlashMLA kernels are SM100-only) with `MTP=3` vs. `DFlash2 k=7`.
+By default, `nemochonk-gb10` runs Humming MXFP4 routed experts with BF16 activations (`HummingIndexedExperts [w=float4e2m1, a=none]`). Because `nemochonk-vllm` (`humming 0.1.20`) already supports `(kMxfp4Static, kMxfp8Dynamic)` on SM121, MXFP8 MoE activations can be enabled directly at launch via `--quantization-config '{"moe":{"activation":"mxfp8"}}'` (zero image rebuild), which loads all 28 target MoE layers plus the MTP MoE layer as `HummingIndexedExperts [w=float4e2m1, a=float8e4m3]`.
+
+### End-to-End Comparison (`reasoning_effort=low`, `concurrency=16`)
+
+| Metric | BF16 Activations (`a=none`) | MXFP8 Activations (`a=float8e4m3`) | Delta |
+| --- | ---: | ---: | ---: |
+| Startup to `/health` | 270 s | 315 s | +45 s |
+| KV cache capacity (`0.80` util) | 4.75M tokens | 4.22M tokens | -11.0% |
+| Single-stream (`Primes` / `Coding`) | 34.45 / 27.56 tok/s | 33.49 / 27.80 tok/s | -2.8% / +0.9% |
+| `HumanEval+` agg throughput (`c=16`) | 170.8 tok/s (`174.2` gen-only) | **177.6 tok/s** (`181.4` gen-only) | **+4.0%** |
+| `HumanEval+` wall time (`164` tasks) | 340.3 s (`354.4` mean tok) | 342.8 s (`371.3` mean tok) | +0.7% |
+| `HumanEval` (base) | **98.17%** (161/164) | 96.95% (159/164) | -1.22 pp (`p = 0.50`, 2↓ / 0↑) |
+| `HumanEval+` (plus) | **93.90%** (154/164) | 91.46% (150/164) | -2.44 pp (`p = 0.125`, 4↓ / 0↑) |
+| Truncated (2K cap) | 2 | 4 | +2 |
+
+- **Paired flips vs. BF16 activations:** `35.4%` exact answer match; regressions on `HumanEval/36, 76` (base) and `HumanEval/22, 36, 76, 163` (plus), with `0` improvements.
+
+### Humming Kernel Microbenchmark (`E=512`, `top_k=10`)
+
+Standalone GB10 kernel timings on NemoChonk's exact routed-expert shapes (`w13: 4096×768`, `w2: 768×4096`) show why MXFP8 activations barely improve decode speed on GB10:
+
+| GEMM | Mode | `M=4` (1 req + MTP=3) | `M=16` (4 reqs + MTP=3) | `M=64` (16 reqs + MTP=3) |
+| --- | --- | ---: | ---: | ---: |
+| `w13` (`4096×768`) | BF16 (`a=none`) | 277 µs | **986 µs** | 2,753 µs |
+| `w13` (`4096×768`) | MXFP8 (`kMxfp8Dynamic`) | **257 µs** | 1,050 µs | **2,752 µs** |
+| `w2` (`768×4096`) | BF16 (`a=none`) | **276 µs** | **1,101 µs** | 2,874 µs |
+| `w2` (`768×4096`) | MXFP8 (`kMxfp8Dynamic`) | 329 µs | 1,136 µs | **2,735 µs** |
+
+On GB10's unified LPDDR5X (~250–273 GB/s), MoE decode is **weight-bandwidth bound** reading ~60 MB (`M=4`, ~40 active experts) to ~550 MB (`M=64`, ~365 active experts) of MXFP4 weights per GEMM. Quantizing activations to MXFP8 shrinks a comparatively small tensor and speeds up Tensor Core compute rather than DRAM reads (while paying online activation quantization overhead), so default **BF16 activations** remain the better choice on GB10.
 
 ---
 
-## 6. Reproducing the Serving Setup
+## 6. Key Takeaways for DGX Spark (GB10)
+
+1. **Substantially higher coding intelligence:** `NemoChonk-Nano` (`95.2B` total / `6.7B` active) outperforms `Inkling-2-Mini` across every coding benchmark, jumping from `~77%` to **`91.61%`** coding macro average, driven especially by code execution/tracing (`CRUXEval-O`: `95.00%`, `CRUXEval-I`: `97.12%`) and near-saturated base `HumanEval` (`98.17%`).
+2. **More disciplined reasoning length:** On `HumanEval+`, `NemoChonk low` achieves the highest overall `HumanEval+` score (`93.90%`) in **340.3 s** — **1.9× faster wall-clock time** than `Inkling nvfp4` default reasoning (`648.3 s` for `89.63%`) because it uses `5.2×` fewer tokens (`354` vs. `1,853`). Even at `high`, NemoChonk uses half as many tokens and truncates `5×` less often.
+3. **Speed & memory bottleneck on GB10:** At equal token budgets, `Inkling-2-Mini (nvfp4)` is **2.66× faster** (`486.5` vs. `182.8 tok/s` at concurrency 16; `~74 tok/s` vs. `~28–34 tok/s` single-stream) and leaves far more unified memory headroom (`~17.6 GiB` weights vs. `~60 GiB` weights / `107 GiB` total RSS). On GB10, NemoChonk's decode speed is primarily bounded by unified-memory bandwidth reading 512-expert MXFP4 weights (`6.7B` active params) and `MTP=3` speculation (`2.55–2.96` mean accepted tokens/step vs. `DFlash2 k=7`); switching MoE activations from BF16 to MXFP8 adds only `+4.0%` batched tok/s at the cost of lower `HumanEval+` accuracy and smaller KV cache.
+
+---
+
+## 7. Reproducing the Serving Setup
 
 ```bash
 # 1. Build the GB10-patched vLLM image (~43 GB, no CUDA compilation)
